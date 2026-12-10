@@ -1,0 +1,21 @@
+[package]
+name = "strictly-mac-cleaner"
+version = "0.1.0"
+edition = "2021"
+description = "Strictly Mac Cleaner - lightweight macOS cleanup helper"
+rust-version = "1.95"
+
+[dependencies]
+# The OpenGL (glow) renderer keeps the app small. x11 and wayland are only used on Linux,
+# where the app is developed and tested.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "x11", "wayland"] }
+egui_extras = "0.38"
+walkdir = "2.5"
+rfd = "0.18"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
