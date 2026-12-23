@@ -63,7 +63,12 @@ fn main() -> eframe::Result {
             .with_title(APP_NAME)
             .with_inner_size([1080.0, 720.0])
             .with_min_inner_size([820.0, 560.0])
-            .with_icon(app_icon()),
+            .with_icon(app_icon())
+            // macOS: the sidebar and content run up under a transparent title bar, like
+            // Finder and System Settings. Ignored on other systems.
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
         ..Default::default()
     };
     eframe::run_native(

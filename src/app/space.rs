@@ -12,17 +12,6 @@ pub(super) fn usage_bar(ui: &mut egui::Ui, fraction: f32, width: f32, color: Col
     painter.rect_filled(filled, CornerRadius::same(4), color);
 }
 
-/// Bar color for how full a drive is.
-pub(super) fn fullness_color(used: f32) -> Color32 {
-    if used > 0.9 {
-        DANGER
-    } else if used > 0.75 {
-        Color32::from_rgb(214, 140, 20)
-    } else {
-        ACCENT
-    }
-}
-
 enum Row {
     Dir(usize),
     File(String, u64),
@@ -63,38 +52,20 @@ impl CleanerApp {
             return;
         }
         let drives = self.drives.clone();
+        let english = self.english;
         let mut analyze = None;
-        ui.horizontal_wrapped(|ui| {
+        list(ui, |list| {
             for drive in &drives {
-                egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, CARD_STROKE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(220.0);
-                        let used = if drive.total > 0 { 1.0 - drive.free as f32 / drive.total as f32 } else { 0.0 };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(drive.root.display().to_string()).strong().color(TEXT));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(self.t("Phân tích", "Analyze")).small().color(ACCENT)).frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    analyze = Some(drive.root.clone());
-                                }
-                            });
-                        });
-                        usage_bar(ui, used, 192.0, fullness_color(used));
-                        let text = if self.english {
-                            format!("{} free of {}", format_size(drive.free), format_size(drive.total))
-                        } else {
-                            format!("Còn trống {} / {}", format_size(drive.free), format_size(drive.total))
-                        };
-                        ui.label(RichText::new(text).small().color(if used > 0.9 { DANGER } else { MUTED }));
-                    });
+                let subtitle = if drive.root == std::path::Path::new("/") {
+                    tr(english, "Ổ khởi động", "Start-up disk").to_string()
+                } else {
+                    drive.root.display().to_string()
+                };
+                if list.row(|ui| {
+                    wizard::disk_row(ui, english, &drive.name(), &subtitle, Some(drive), Some(tr(english, "Phân tích", "Analyze")))
+                }) {
+                    analyze = Some(drive.root.clone());
+                }
             }
         });
         ui.add_space(12.0);
@@ -259,7 +230,7 @@ impl CleanerApp {
                                     if platform::CAN_REVEAL
                                         && ui
                                             .add(
-                                                egui::Button::new(RichText::new(tr(english, "Mở", "Open")).small().color(ACCENT))
+                                                egui::Button::new(RichText::new(tr(english, "Hiện", "Show")).small().color(ACCENT))
                                                     .frame(false),
                                             )
                                             .clicked()
