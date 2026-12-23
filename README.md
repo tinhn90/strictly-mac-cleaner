@@ -21,7 +21,7 @@ The main screen is a step-by-step wizard. It scans, shows what it found one step
 5. **Confirm.** A summary of everything chosen and the space it should free.
 6. **Report.** Files and folders deleted, space freed per section, free space on Macintosh HD before and after, anything that failed, and links to the other tools.
 
-On every review step, items are grouped by kind (for example "Chrome cache" or "Xcode DerivedData"). Groups marked **Safe** (recognized caches that are rebuilt automatically) are ticked by default. Groups marked **Review** (temporary files, logs, crash reports, old installers, Xcode archives and device support files, AI models, Python environments, the Maven repository, NuGet packages, the Trash, Docker images and volumes, and macOS tasks that remove snapshots or installers) start unticked: tick them one by one, or tick **Clean this whole group**. Expand a group to see its largest items and show them in the Finder. Files chosen in the wizard are deleted permanently.
+On every review step, items are grouped by kind (for example "Chrome cache" or "Xcode DerivedData"). Groups marked **Safe** (recognized caches that are rebuilt automatically) are ticked by default. Groups marked **Review** (temporary files, logs, crash reports, old installers, Xcode archives and device support files, AI models, Python environments, the Maven repository, NuGet packages, the Trash, Docker images and volumes, and macOS tasks that remove snapshots or installers) start unticked: tick them one by one, or tick **Choose all**. Click a group's row to see its largest items and show them in the Finder. Files chosen in the wizard are deleted permanently.
 
 ### For developers
 

@@ -3,6 +3,7 @@
 mod apps_page;
 mod history_page;
 mod space;
+mod style;
 mod wizard;
 
 use crate::{
@@ -25,27 +26,14 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use style::*;
 
 const MB: u64 = 1024 * 1024;
 const LARGE_FILE_THRESHOLDS: [u64; 5] = [100 * MB, 250 * MB, 500 * MB, 1024 * MB, 5 * 1024 * MB];
 const TEMP_AGE_CHOICES: [u64; 4] = [1, 3, 7, 30];
 const DUPLICATE_THRESHOLDS: [u64; 4] = [MB, 10 * MB, 100 * MB, 1024 * MB];
-
-// Palette.
-const ACCENT: Color32 = Color32::from_rgb(64, 104, 232);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(232, 239, 255);
-const SIDEBAR: Color32 = Color32::from_rgb(24, 33, 52);
-const SIDEBAR_HOVER: Color32 = Color32::from_rgb(42, 56, 84);
-const SIDEBAR_TEXT: Color32 = Color32::from_rgb(226, 232, 243);
-const SIDEBAR_MUTED: Color32 = Color32::from_rgb(146, 160, 186);
-const BACKGROUND: Color32 = Color32::from_rgb(244, 246, 251);
-const CARD_STROKE: Color32 = Color32::from_rgb(225, 230, 240);
-const TEXT: Color32 = Color32::from_rgb(28, 36, 52);
-const MUTED: Color32 = Color32::from_rgb(98, 110, 132);
-const DANGER: Color32 = Color32::from_rgb(200, 52, 62);
-const SUCCESS: Color32 = Color32::from_rgb(30, 135, 88);
 
 fn tr(english: bool, vi: &'static str, en: &'static str) -> &'static str {
     if english {
@@ -146,6 +134,8 @@ pub struct CleanerApp {
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     status: Status,
+    /// When the status last changed; the toast hides a few seconds later.
+    status_since: Instant,
     dialog: Option<Dialog>,
     drives: Vec<DriveInfo>,
     // Disk usage page.
@@ -177,17 +167,17 @@ fn risk_label(risk: Risk, english: bool) -> &'static str {
 
 fn risk_color(risk: Risk) -> Color32 {
     match risk {
-        Risk::Normal => Color32::from_rgb(30, 135, 88),
-        Risk::Warning => Color32::from_rgb(170, 110, 10),
-        Risk::Dangerous => Color32::from_rgb(196, 50, 60),
+        Risk::Normal => SUCCESS,
+        Risk::Warning => WARNING,
+        Risk::Dangerous => DANGER,
     }
 }
 
 fn risk_fill(risk: Risk) -> Color32 {
     match risk {
-        Risk::Normal => Color32::from_rgb(226, 246, 235),
-        Risk::Warning => Color32::from_rgb(255, 243, 214),
-        Risk::Dangerous => Color32::from_rgb(253, 230, 232),
+        Risk::Normal => Color32::from_rgb(228, 245, 233),
+        Risk::Warning => Color32::from_rgb(255, 241, 222),
+        Risk::Dangerous => Color32::from_rgb(253, 229, 231),
     }
 }
 
@@ -195,9 +185,9 @@ fn risk_fill(risk: Risk) -> Color32 {
 fn tone_colors(tone: Tone) -> (Color32, Color32) {
     match tone {
         Tone::Info => (ACCENT, ACCENT_SOFT),
-        Tone::Success => (SUCCESS, Color32::from_rgb(226, 246, 235)),
-        Tone::Warning => (Color32::from_rgb(150, 96, 8), Color32::from_rgb(255, 243, 214)),
-        Tone::Error => (DANGER, Color32::from_rgb(253, 230, 232)),
+        Tone::Success => (SUCCESS, Color32::from_rgb(228, 245, 233)),
+        Tone::Warning => (WARNING, Color32::from_rgb(255, 241, 222)),
+        Tone::Error => (DANGER, Color32::from_rgb(253, 229, 231)),
     }
 }
 
@@ -222,25 +212,12 @@ fn icon_badge(ui: &mut egui::Ui, tone: Tone, radius: f32) {
     }
 }
 
-fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0, CARD_STROKE))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui)
-        })
-        .inner
-}
-
 fn notice(ui: &mut egui::Ui, tone: Tone, text: impl Into<String>) {
     let (fg, bg) = tone_colors(tone);
-    egui::Frame::new().fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+    egui::Frame::new().fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            icon_badge(ui, tone, 8.0);
+            icon_badge(ui, tone, 7.0);
             ui.add(egui::Label::new(RichText::new(text.into()).color(fg)).wrap());
         });
     });
@@ -250,76 +227,13 @@ fn dialog_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::WHITE)
         .stroke(Stroke::new(1.0, CARD_STROKE))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(22))
-        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(40) })
-}
-
-fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE).strong())
-        .fill(ACCENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 34.0))
-}
-
-fn danger_button(text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE).strong())
-        .fill(DANGER)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 34.0))
-}
-
-fn secondary_button(text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(TEXT))
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0, CARD_STROKE))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 34.0))
-}
-
-fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
-    ui.label(RichText::new(subtitle).color(MUTED));
-    ui.add_space(14.0);
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(20))
+        .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(45) })
 }
 
 pub fn setup_style(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("noto_sans".to_owned(), egui::FontData::from_static(include_bytes!("../assets/NotoSans.ttf")).into());
-    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "noto_sans".to_owned());
-    fonts.families.entry(egui::FontFamily::Monospace).or_default().push("noto_sans".to_owned());
-    ctx.set_fonts(fonts);
-    ctx.set_theme(egui::ThemePreference::Light);
-    ctx.style_mut_of(egui::Theme::Light, |style| {
-        let visuals = &mut style.visuals;
-        visuals.panel_fill = BACKGROUND;
-        visuals.window_fill = Color32::WHITE;
-        visuals.window_corner_radius = CornerRadius::same(14);
-        visuals.extreme_bg_color = Color32::WHITE;
-        visuals.faint_bg_color = Color32::from_rgb(247, 249, 253);
-        visuals.override_text_color = None;
-        visuals.selection.bg_fill = ACCENT;
-        visuals.hyperlink_color = ACCENT;
-        for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
-            widget.corner_radius = CornerRadius::same(8);
-        }
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(236, 240, 248);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(236, 240, 248);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(222, 231, 250);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(222, 231, 250);
-        visuals.widgets.active.bg_fill = ACCENT;
-        // A visible outline makes checkboxes and drop-downs easy to spot on white cards.
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(178, 189, 210));
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        style.spacing.button_padding = egui::vec2(14.0, 6.0);
-        style.spacing.interact_size.y = 28.0;
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.5));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.5));
-        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-    });
+    style::setup(ctx);
 }
 
 impl CleanerApp {
@@ -346,6 +260,7 @@ impl CleanerApp {
             tx,
             rx,
             status: Status::Welcome,
+            status_since: Instant::now(),
             dialog: None,
             drives,
             tree: None,
@@ -403,7 +318,12 @@ impl CleanerApp {
 
     /// Shows a message in the status bar.
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
-        self.status = Status::Text(tone, text.into());
+        self.set_status(Status::Text(tone, text.into()));
+    }
+
+    fn set_status(&mut self, status: Status) {
+        self.status = status;
+        self.status_since = Instant::now();
     }
 
     fn handle_messages(&mut self) {
@@ -411,12 +331,12 @@ impl CleanerApp {
             self.job = None;
             match msg {
                 WorkerMsg::Scanned(result) => {
-                    self.status = Status::ScanDone {
+                    self.set_status(Status::ScanDone {
                         found: result.items.len(),
                         bytes: result.items.iter().map(|item| item.size).sum(),
                         cancelled: result.cancelled,
                         skipped_cloud: result.skipped_cloud,
-                    };
+                    });
                     self.items = result.items;
                     self.search.clear();
                     self.show_risk = [true; 3];
@@ -432,13 +352,13 @@ impl CleanerApp {
                         item.selected = false;
                     }
                     self.filter_dirty = true;
-                    self.status = Status::Deleted {
+                    self.set_status(Status::Deleted {
                         deleted: report.deleted.len(),
                         freed: report.freed,
                         failed: report.failed,
                         missing: report.missing,
                         trashed: report.trashed,
-                    };
+                    });
                 }
                 WorkerMsg::Analyzed(tree) => self.analyzed(tree),
                 WorkerMsg::WizardScanned(found) => self.wizard_scanned(*found),
@@ -534,104 +454,164 @@ impl CleanerApp {
     // ---------------------------------------------------------------- layout
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 18));
-        egui::Panel::left("sidebar").resizable(false).exact_size(216.0).frame(frame).show(ui, |ui| {
+        let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: 12 });
+        egui::Panel::left("sidebar").resizable(false).exact_size(208.0).frame(frame).show(ui, |ui| {
+            // Room for the window buttons, which sit on top of the sidebar on macOS.
+            ui.add_space(if cfg!(target_os = "macos") { 40.0 } else { 14.0 });
             ui.horizontal(|ui| {
-                egui::Frame::new().fill(ACCENT).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 6)).show(
-                    ui,
-                    |ui| {
-                        ui.label(RichText::new("SM").size(16.0).strong().color(Color32::WHITE));
-                    },
-                );
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Strictly").size(17.0).strong().color(Color32::WHITE));
-                    ui.label(RichText::new("Mac Cleaner").size(12.0).color(SIDEBAR_MUTED));
-                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Strictly Mac Cleaner").size(14.0).strong().color(TEXT));
             });
-            ui.add_space(18.0);
+            ui.add_space(8.0);
             let find_label = if self.items.is_empty() {
                 self.t("Tệp lớn & trùng lặp", "Large & duplicate files").to_string()
             } else {
-                format!("{}  ({})", self.t("Tệp lớn & trùng lặp", "Large & duplicates"), self.items.len())
+                format!("{} ({})", self.t("Tệp lớn & trùng lặp", "Large & duplicates"), self.items.len())
             };
             let nav = [
-                (Some(self.t("DỌN DẸP", "CLEAN UP")), Page::Wizard, self.t("Dọn dẹp", "Clean up").to_string()),
-                (Some(self.t("CÔNG CỤ", "TOOLS")), Page::Space, self.t("Dung lượng ổ đĩa", "Disk usage").to_string()),
-                (None, Page::Find, find_label),
-                (None, Page::Apps, self.t("Ứng dụng", "Applications").to_string()),
-                (Some(self.t("NHẬT KÝ", "LOG")), Page::History, self.t("Lịch sử dọn dẹp", "Cleanup history").to_string()),
+                (Some(self.t("Dọn dẹp", "Clean Up")), Page::Wizard, Icon::Sparkle, self.t("Dọn dẹp máy Mac", "Clean Up Mac").to_string()),
+                (Some(self.t("Công cụ", "Tools")), Page::Space, Icon::Disk, self.t("Dung lượng ổ đĩa", "Disk Usage").to_string()),
+                (None, Page::Find, Icon::Search, find_label),
+                (None, Page::Apps, Icon::Apps, self.t("Ứng dụng", "Applications").to_string()),
+                (Some(self.t("Nhật ký", "Log")), Page::History, Icon::Clock, self.t("Lịch sử dọn dẹp", "Cleanup History").to_string()),
             ];
-            for (group, page, label) in nav {
+            for (group, page, kind, label) in nav {
                 if let Some(group) = group {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(group).size(11.0).strong().color(SIDEBAR_MUTED));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(group).size(11.0).strong().color(TERTIARY));
+                    });
+                    ui.add_space(2.0);
                 }
                 let active = self.page == page;
-                let button = egui::Button::new(RichText::new(label).size(15.0).color(if active { Color32::WHITE } else { SIDEBAR_TEXT }))
-                    .fill(if active { ACCENT } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(ui.available_width(), 34.0));
-                let response = ui.add(button);
-                if response.hovered() && !active {
-                    ui.painter().rect_filled(response.rect, CornerRadius::same(8), SIDEBAR_HOVER.gamma_multiply(0.35));
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+                let painter = ui.painter();
+                if active {
+                    painter.rect_filled(rect, CornerRadius::same(6), ACCENT);
+                } else if response.hovered() {
+                    painter.rect_filled(rect, CornerRadius::same(6), Color32::from_black_alpha(14));
                 }
+                let color = if active { Color32::WHITE } else { TEXT };
+                let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(16.0, 16.0));
+                icon(painter, icon_rect, kind, if active { Color32::WHITE } else { ACCENT });
+                painter.text(
+                    egui::pos2(rect.left() + 34.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(13.5),
+                    color,
+                );
                 if response.clicked() {
                     self.page = page;
                 }
+                ui.add_space(2.0);
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                ui.label(
-                    RichText::new(self.t("Chạy hoàn toàn trên máy • Không telemetry", "Runs locally • No telemetry"))
-                        .size(11.0)
-                        .color(SIDEBAR_MUTED),
-                );
-                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    for (english, label) in [(false, "Tiếng Việt"), (true, "English")] {
-                        let active = self.english == english;
-                        let button =
-                            egui::Button::new(RichText::new(label).size(13.0).color(if active { Color32::WHITE } else { SIDEBAR_MUTED }))
-                                .fill(if active { SIDEBAR_HOVER } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::new(1.0, SIDEBAR_HOVER))
-                                .corner_radius(CornerRadius::same(6));
-                        if ui.add(button).clicked() && !active {
-                            self.english = english;
-                            self.filter_dirty = true;
-                        }
-                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(self.t("Chạy trên máy • Không telemetry", "Runs locally • No telemetry")).size(11.0).color(TERTIARY),
+                    );
                 });
-                ui.label(RichText::new(self.t("Ngôn ngữ", "Language")).size(11.0).color(SIDEBAR_MUTED));
+                ui.add_space(4.0);
+                // A two-segment control for the language.
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(6), Color32::from_black_alpha(16));
+                let half = rect.width() / 2.0;
+                for (index, (english, label)) in [(false, "Tiếng Việt"), (true, "English")].into_iter().enumerate() {
+                    let segment =
+                        egui::Rect::from_min_size(egui::pos2(rect.left() + half * index as f32, rect.top()), egui::vec2(half, 24.0));
+                    let response = ui.interact(segment, egui::Id::unique("language").with(index), egui::Sense::click());
+                    let active = self.english == english;
+                    if active {
+                        ui.painter().rect(
+                            segment.shrink(2.0),
+                            CornerRadius::same(5),
+                            Color32::WHITE,
+                            Stroke::new(0.5, Color32::from_black_alpha(30)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().text(
+                        segment.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(12.0),
+                        if active { TEXT } else { MUTED },
+                    );
+                    if response.clicked() && !active {
+                        self.english = english;
+                        self.filter_dirty = true;
+                    }
+                }
             });
         });
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, CARD_STROKE)).inner_margin(Margin::symmetric(18, 8));
-        egui::Panel::bottom("status").resizable(false).frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| match self.job {
-                Some(job) => {
-                    ui.spinner();
-                    let text = match job {
-                        Job::Scan if self.progress.cancelled() => self.t("Đang dừng quét…", "Stopping scan…"),
-                        Job::Scan => self.t("Đang quét…", "Scanning…"),
-                        Job::Delete => self.t("Đang xóa các tệp đã chọn…", "Deleting selected files…"),
-                        Job::Wizard if self.progress.cancelled() => self.t("Đang dừng…", "Stopping…"),
-                        Job::Wizard => self.t("Đang dọn dẹp theo từng bước…", "Running the cleanup…"),
-                        Job::Analyze => self.t("Đang phân tích dung lượng…", "Analyzing disk usage…"),
-                        Job::LoadApps => self.t("Đang đọc danh sách ứng dụng…", "Reading your apps…"),
-                        Job::TrashApp => self.t("Đang chuyển ứng dụng vào Thùng rác…", "Moving the app to the Trash…"),
-                    };
-                    ui.label(RichText::new(text).color(MUTED));
-                }
-                None => {
-                    let (tone, text) = self.status_text();
-                    icon_badge(ui, tone, 8.0);
-                    ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap());
-                }
-            });
+    /// Progress of the running job, or the latest message for a few seconds, floating at the
+    /// bottom of the window so it never pushes the page around.
+    fn toast(&mut self, ctx: &egui::Context) {
+        let job_text = self.job.map(|job| match job {
+            Job::Scan if self.progress.cancelled() => self.t("Đang dừng quét…", "Stopping scan…"),
+            Job::Scan => self.t("Đang quét…", "Scanning…"),
+            Job::Delete => self.t("Đang xóa các tệp đã chọn…", "Deleting selected files…"),
+            Job::Wizard if self.progress.cancelled() => self.t("Đang dừng…", "Stopping…"),
+            Job::Wizard => self.t("Đang dọn dẹp…", "Working…"),
+            Job::Analyze => self.t("Đang phân tích dung lượng…", "Analyzing disk usage…"),
+            Job::LoadApps => self.t("Đang đọc danh sách ứng dụng…", "Reading your apps…"),
+            Job::TrashApp => self.t("Đang chuyển ứng dụng vào Thùng rác…", "Moving the app to the Trash…"),
         });
+        // The wizard shows its own progress.
+        let job_text = job_text.filter(|_| self.job != Some(Job::Wizard));
+        let message = match (&self.status, job_text) {
+            (_, Some(_)) | (Status::Welcome, None) => None,
+            _ => {
+                let (tone, text) = self.status_text();
+                let lasts = if matches!(tone, Tone::Warning | Tone::Error) { 15.0 } else { 6.0 };
+                let left = lasts - self.status_since.elapsed().as_secs_f32();
+                if left > 0.0 {
+                    ctx.request_repaint_after(Duration::from_secs_f32(left));
+                    Some((tone, text))
+                } else {
+                    None
+                }
+            }
+        };
+        if job_text.is_none() && message.is_none() {
+            return;
+        }
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(104.0, -64.0))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, CARD_STROKE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .shadow(egui::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(30) })
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.horizontal(|ui| {
+                            if let Some(text) = job_text {
+                                ui.spinner();
+                                ui.label(RichText::new(text).color(TEXT));
+                            } else if let Some((tone, text)) = &message {
+                                icon_badge(ui, *tone, 8.0);
+                                ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap());
+                                if ui.add(egui::Button::new(RichText::new("×").size(16.0).color(MUTED)).frame(false)).clicked() {
+                                    close = true;
+                                }
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.status = Status::Welcome;
+        }
     }
 
     fn scan_progress(&mut self, ui: &mut egui::Ui) {
@@ -682,93 +662,63 @@ impl CleanerApp {
             ),
         );
         let idle = self.idle();
-        ui.columns(2, |columns| {
-            card(&mut columns[0], |ui| {
-                ui.label(RichText::new(self.t("Tìm tệp lớn", "Find large files")).size(18.0).strong().color(TEXT));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(self.t(
-                        "Liệt kê tệp lớn trong thư mục bạn chọn để bạn tự quyết định giữ hay xóa.",
-                        "Lists big files in a folder you pick so you can decide what to keep.",
-                    ))
-                    .color(MUTED),
-                );
-                ui.horizontal(|ui| {
-                    ui.label(self.t("Từ", "At least"));
-                    egui::ComboBox::from_id_salt("threshold").selected_text(format_size(self.large_min_size)).show_ui(ui, |ui| {
+        let english = self.english;
+        let mut scan = None;
+        list(ui, |list| {
+            let folder_note = |folder: &Option<PathBuf>| folder.as_ref().map(|folder| folder.display().to_string());
+            let large_note = folder_note(&self.folder);
+            let large_text =
+                tr(english, "Liệt kê tệp lớn để bạn tự quyết định giữ hay xóa.", "Lists big files so you can decide what to keep.");
+            let large_sub = large_note.map_or_else(|| large_text.to_string(), |folder| format!("{large_text} {folder}"));
+            list.titled_row(RichText::new(tr(english, "Tệp lớn", "Large files")).color(TEXT), &large_sub, |ui| {
+                if ui.add_enabled(idle, primary_button(tr(english, "Chọn thư mục…", "Choose Folder…"))).clicked() {
+                    scan = Some(false);
+                }
+                egui::ComboBox::from_id_salt("threshold")
+                    .icon(popup_icon)
+                    .selected_text(format!("{} {}", tr(english, "từ", "from"), format_size(self.large_min_size)))
+                    .show_ui(ui, |ui| {
                         for size in LARGE_FILE_THRESHOLDS {
                             ui.selectable_value(&mut self.large_min_size, size, format_size(size));
                         }
                     });
-                });
-                if let Some(folder) = &self.folder {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{} {}", self.t("Thư mục:", "Folder:"), folder.display())).small().color(MUTED),
-                        )
-                        .truncate(),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(idle, primary_button(self.t("Chọn thư mục và quét…", "Choose folder & scan…"))).clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.folder = Some(folder.clone());
-                            self.start_scan(ScanRequest::LargeFiles { folder, min_size: self.large_min_size });
-                        }
-                    }
-                    if let Some(folder) = self.folder.clone() {
-                        if ui.add_enabled(idle, secondary_button(self.t("Quét lại", "Rescan"))).clicked() {
-                            self.start_scan(ScanRequest::LargeFiles { folder, min_size: self.large_min_size });
-                        }
-                    }
-                });
             });
-            card(&mut columns[1], |ui| {
-                ui.label(RichText::new(self.t("Tìm tệp trùng lặp", "Find duplicate files")).size(18.0).strong().color(TEXT));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(self.t(
-                        "So sánh từng byte để tìm tệp giống hệt nhau. Mỗi nhóm giữ lại bản cũ nhất, chỉ liệt kê các bản thừa.",
-                        "Compares every byte to find identical files. One copy (the oldest) is kept in each group; only the extra copies are listed.",
-                    ))
-                    .color(MUTED),
-                );
-                ui.horizontal(|ui| {
-                    ui.label(self.t("Từ", "At least"));
-                    egui::ComboBox::from_id_salt("duplicate-threshold").selected_text(format_size(self.duplicate_min_size)).show_ui(
-                        ui,
-                        |ui| {
-                            for size in DUPLICATE_THRESHOLDS {
-                                ui.selectable_value(&mut self.duplicate_min_size, size, format_size(size));
-                            }
-                        },
-                    );
-                });
-                if let Some(folder) = &self.duplicate_folder {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{} {}", self.t("Thư mục:", "Folder:"), folder.display())).small().color(MUTED),
-                        )
-                        .truncate(),
-                    );
+            let dup_note = folder_note(&self.duplicate_folder);
+            let dup_text = tr(
+                english,
+                "So sánh từng byte. Mỗi nhóm giữ bản cũ nhất, chỉ liệt kê bản thừa.",
+                "Compares every byte. The oldest copy in each group is kept; only extra copies are listed.",
+            );
+            let dup_sub = dup_note.map_or_else(|| dup_text.to_string(), |folder| format!("{dup_text} {folder}"));
+            list.titled_row(RichText::new(tr(english, "Tệp trùng lặp", "Duplicate files")).color(TEXT), &dup_sub, |ui| {
+                if ui.add_enabled(idle, primary_button(tr(english, "Chọn thư mục…", "Choose Folder…"))).clicked() {
+                    scan = Some(true);
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(idle, primary_button(self.t("Chọn thư mục và quét…", "Choose folder & scan…"))).clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.duplicate_folder = Some(folder.clone());
-                            self.start_scan(ScanRequest::Duplicates { folder, min_size: self.duplicate_min_size });
+                egui::ComboBox::from_id_salt("duplicate-threshold")
+                    .icon(popup_icon)
+                    .selected_text(format!("{} {}", tr(english, "từ", "from"), format_size(self.duplicate_min_size)))
+                    .show_ui(ui, |ui| {
+                        for size in DUPLICATE_THRESHOLDS {
+                            ui.selectable_value(&mut self.duplicate_min_size, size, format_size(size));
                         }
-                    }
-                    if let Some(folder) = self.duplicate_folder.clone() {
-                        if ui.add_enabled(idle, secondary_button(self.t("Quét lại", "Rescan"))).clicked() {
-                            self.start_scan(ScanRequest::Duplicates { folder, min_size: self.duplicate_min_size });
-                        }
-                    }
-                });
+                    });
             });
         });
+        match scan {
+            Some(false) => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.folder = Some(folder.clone());
+                    self.start_scan(ScanRequest::LargeFiles { folder, min_size: self.large_min_size });
+                }
+            }
+            Some(true) => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.duplicate_folder = Some(folder.clone());
+                    self.start_scan(ScanRequest::Duplicates { folder, min_size: self.duplicate_min_size });
+                }
+            }
+            None => {}
+        }
         ui.add_space(12.0);
         self.results_section(ui);
     }
@@ -957,7 +907,7 @@ impl CleanerApp {
                             let risk = item.risk();
                             row.set_selected(item.selected);
                             row.col(|ui| {
-                                ui.checkbox(&mut item.selected, "");
+                                check(ui, &mut item.selected, "");
                             });
                             row.col(|ui| {
                                 ui.label(RichText::new(format_size(item.size)).strong().color(TEXT));
@@ -997,7 +947,10 @@ impl CleanerApp {
                             row.col(|ui| {
                                 if platform::CAN_REVEAL
                                     && ui
-                                        .add(egui::Button::new(RichText::new(tr(english, "Mở", "Open")).small().color(ACCENT)).frame(false))
+                                        .add(
+                                            egui::Button::new(RichText::new(tr(english, "Hiện", "Show")).small().color(ACCENT))
+                                                .frame(false),
+                                        )
                                         .on_hover_text(tr(english, "Hiện trong Finder", "Show in Finder"))
                                         .clicked()
                                 {
@@ -1062,7 +1015,7 @@ impl CleanerApp {
                         ui.label(RichText::new("…").color(MUTED));
                     }
                     ui.add_space(6.0);
-                    ui.checkbox(to_trash, tr(english, "Chuyển vào Thùng rác (có thể khôi phục)", "Move to the Trash (can be restored)"));
+                    check(ui, to_trash, tr(english, "Chuyển vào Thùng rác (có thể khôi phục)", "Move to the Trash (can be restored)"));
                     if *to_trash {
                         notice(
                             ui,
@@ -1095,7 +1048,8 @@ impl CleanerApp {
                                 format!("Có {dangerous} tệp lớn hoặc bản trùng lặp có thể là dữ liệu cá nhân của bạn.")
                             },
                         );
-                        ui.checkbox(
+                        check(
+                            ui,
                             acknowledged,
                             tr(
                                 english,
@@ -1142,16 +1096,28 @@ impl eframe::App for CleanerApp {
         self.handle_messages();
         let ctx = ui.ctx().clone();
         self.sidebar(ui);
-        self.status_bar(ui);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACKGROUND).inner_margin(Margin::symmetric(28, 22))).show(ui, |ui| {
-            match self.page {
-                Page::Wizard => self.wizard_page(ui),
-                Page::Find => self.find_page(ui),
-                Page::Space => self.space_page(ui),
-                Page::History => self.history_page(ui),
-                Page::Apps => self.apps_page(ui),
-            }
+        let top = if cfg!(target_os = "macos") { 34 } else { 20 };
+        let frame = egui::Frame::new().fill(BACKGROUND).inner_margin(Margin { left: 28, right: 28, top, bottom: 14 });
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.page {
+            Page::Wizard => self.wizard_page(ui),
+            Page::Find => self.find_page(ui),
+            Page::Space => self.space_page(ui),
+            Page::History => self.history_page(ui),
+            Page::Apps => self.apps_page(ui),
         });
+        if cfg!(target_os = "macos") {
+            // The title bar is transparent and covered by the app, so let its strip move the window.
+            let strip = egui::Rect::from_min_size(ctx.content_rect().min, egui::vec2(ctx.content_rect().width(), 30.0));
+            let response = ui.interact(strip, egui::Id::unique("title-bar"), egui::Sense::click_and_drag());
+            if response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if response.double_clicked() {
+                let zoomed = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!zoomed));
+            }
+        }
+        self.toast(&ctx);
         self.dialogs(&ctx);
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));

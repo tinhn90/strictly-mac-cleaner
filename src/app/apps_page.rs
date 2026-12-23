@@ -161,9 +161,8 @@ impl CleanerApp {
                                 if ui
                                     .add_enabled(
                                         idle,
-                                        egui::Button::new(
-                                            RichText::new(tr(english, "Vào Thùng rác…", "Move to Trash…")).small().color(DANGER),
-                                        ),
+                                        egui::Button::new(RichText::new(tr(english, "Vào Thùng rác…", "Move to Trash…")).color(DANGER))
+                                            .frame(false),
                                     )
                                     .clicked()
                                 {
