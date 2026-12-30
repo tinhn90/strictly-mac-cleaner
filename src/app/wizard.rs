@@ -146,6 +146,8 @@ pub(super) struct Wizard {
     free_before: Option<u64>,
     free_after: Option<u64>,
     outcome: Option<Outcome>,
+    /// Groups opened to show their largest items.
+    expanded: HashSet<Category>,
 }
 
 /// The start-up disk; the wizard searches only the home folder on it.
@@ -185,6 +187,7 @@ impl Wizard {
             free_before: None,
             free_after: None,
             outcome: None,
+            expanded: HashSet::new(),
         }
     }
 
@@ -248,6 +251,10 @@ impl Wizard {
         self.mac_selected.iter().zip(estimates).filter(|(chosen, _)| **chosen).filter_map(|(_, estimate)| *estimate).sum()
     }
 
+    fn nothing_chosen(&self) -> bool {
+        self.chosen_bytes() == 0 && self.docker_tasks().is_empty() && self.mac_tasks().is_empty() && !self.simulators_chosen()
+    }
+
     /// Bytes the chosen work is expected to free (Docker is not counted: its sizes are estimates).
     fn chosen_bytes(&self) -> u64 {
         let mut bytes = chosen_totals(&self.temp_groups).1;
@@ -264,153 +271,260 @@ impl Wizard {
     }
 }
 
-fn section_title(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(text).strong().color(color));
+/// One row per group in a grouped list: tick it as a whole, click the row to see its
+/// largest items.
+fn group_list(ui: &mut egui::Ui, english: bool, groups: &mut [Group], expanded: &mut HashSet<Category>) {
+    list(ui, |list| {
+        for group in groups.iter_mut() {
+            let open = expanded.contains(&group.category);
+            if list.row(|ui| group_row(ui, english, group, open)) && !expanded.remove(&group.category) {
+                expanded.insert(group.category);
+            }
+            if open {
+                list.detail(|ui| group_items(ui, english, group));
+            }
+        }
+    });
 }
 
-/// One row per group: tick it as a whole, expand it to see the largest items.
-fn group_rows(ui: &mut egui::Ui, english: bool, groups: &mut [Group], salt: &str) {
-    for group in groups.iter_mut() {
-        egui::Frame::new()
-            .fill(if group.chosen { ACCENT_SOFT } else { Color32::WHITE })
-            .stroke(Stroke::new(1.0, CARD_STROKE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 4))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut group.chosen, RichText::new(group.category.label(english)).strong().color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format_size(group.bytes)).strong().color(TEXT));
-                        let count = group.items.len();
-                        ui.label(RichText::new(if english { format!("{count} items") } else { format!("{count} mục") }).color(MUTED));
-                    });
+/// Draws a group's row by hand so the whole row can be clicked; the checkbox sits on top
+/// and keeps its own clicks. Returns whether the row (not the checkbox) was clicked.
+fn group_row(ui: &mut egui::Ui, english: bool, group: &mut Group, open: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect.expand2(egui::vec2(14.0, 0.0)), CornerRadius::ZERO, Color32::from_black_alpha(6));
+    }
+    let check_rect = egui::Rect::from_min_size(rect.left_top(), egui::vec2(16.0, rect.height()));
+    ui.put(check_rect, Check::new(&mut group.chosen, ""));
+    let painter = ui.painter();
+    let y = rect.center().y;
+    chevron(painter, egui::pos2(rect.right() - 6.0, y), 4.0, open, TERTIARY);
+    let size = painter.layout_no_wrap(format_size(group.bytes), egui::FontId::proportional(13.5), TEXT);
+    let size_left = rect.right() - 22.0 - size.size().x;
+    painter.galley(egui::pos2(size_left, y - size.size().y / 2.0), size, TEXT);
+    let count = group.items.len();
+    let count = painter.layout_no_wrap(
+        if english { format!("{count} item{}", if count == 1 { "" } else { "s" }) } else { format!("{count} mục") },
+        egui::FontId::proportional(12.5),
+        MUTED,
+    );
+    let count_left = size_left - 14.0 - count.size().x;
+    painter.galley(egui::pos2(count_left, y - count.size().y / 2.0), count, MUTED);
+    let label = painter.layout_no_wrap(group.category.label(english).to_string(), egui::FontId::proportional(13.5), TEXT);
+    let label_rect = egui::Rect::from_x_y_ranges(rect.left() + 24.0..=count_left - 10.0, rect.y_range());
+    painter.with_clip_rect(label_rect).galley(egui::pos2(label_rect.left(), y - label.size().y / 2.0), label, TEXT);
+    response.clicked()
+}
+
+/// The largest items of an expanded group.
+fn group_items(ui: &mut egui::Ui, english: bool, group: &Group) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for item in group.items.iter().take(PREVIEW_ROWS) {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new(format_size(item.size)).small().color(TEXT)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if platform::CAN_REVEAL
+                    && ui
+                        .add(link_button(tr(english, "Hiện", "Show")).small())
+                        .on_hover_text(tr(english, "Hiện trong Finder", "Show in Finder"))
+                        .clicked()
+                {
+                    platform::reveal_in_finder(&item.path);
+                }
+                let path = display_path(&item.path);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&path).small().color(MUTED)).truncate())
+                        .on_hover_text(item.path.display().to_string());
                 });
-                let label = if english { "Show the largest" } else { "Xem các mục lớn nhất" };
-                egui::CollapsingHeader::new(RichText::new(label).small().color(ACCENT)).id_salt((salt, group.category.label(true))).show(
-                    ui,
-                    |ui| {
-                        for item in group.items.iter().take(PREVIEW_ROWS) {
-                            ui.horizontal(|ui| {
-                                ui.add_sized([76.0, 18.0], egui::Label::new(RichText::new(format_size(item.size)).small().color(TEXT)));
-                                if platform::CAN_REVEAL
-                                    && ui
-                                        .add(
-                                            egui::Button::new(RichText::new(tr(english, "Hiện", "Show")).small().color(ACCENT))
-                                                .frame(false),
-                                        )
-                                        .on_hover_text(tr(english, "Hiện trong Finder", "Show in Finder"))
-                                        .clicked()
-                                {
-                                    platform::reveal_in_finder(&item.path);
-                                }
-                                let path = item.path.display().to_string();
-                                ui.add(egui::Label::new(RichText::new(&path).small().color(MUTED)).truncate()).on_hover_text(&path);
-                            });
-                        }
-                        let more = group.items.len().saturating_sub(PREVIEW_ROWS);
-                        if more > 0 {
-                            ui.label(
-                                RichText::new(if english { format!("… and {more} more") } else { format!("… và {more} mục khác") })
-                                    .small()
-                                    .color(MUTED),
-                            );
-                        }
-                    },
-                );
             });
-        ui.add_space(4.0);
+        });
+    }
+    let more = group.items.len().saturating_sub(PREVIEW_ROWS);
+    if more > 0 {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(
+                RichText::new(if english { format!("… and {more} more") } else { format!("… và {more} mục khác") }).small().color(MUTED),
+            );
+        });
     }
 }
 
-/// Safe groups, then groups to review with a switch that ticks them all.
-fn risk_sections(ui: &mut egui::Ui, english: bool, groups: &mut [Group], salt: &str) {
+/// A caption with a colored dot, and optionally a "choose all" box on the right.
+fn risk_header(ui: &mut egui::Ui, color: Color32, text: &str, choose_all: Option<(&mut bool, &str)>) -> bool {
+    ui.add_space(10.0);
+    let changed = ui
+        .horizontal(|ui| {
+            ui.add_space(4.0);
+            dot(ui, color);
+            ui.label(RichText::new(text).size(12.5).strong().color(MUTED));
+            let mut changed = false;
+            if let Some((all, label)) = choose_all {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    changed = ui.add(Check::new(all, RichText::new(label).size(12.5).color(MUTED))).changed();
+                });
+            }
+            changed
+        })
+        .inner;
+    ui.add_space(2.0);
+    changed
+}
+
+/// Safe groups, then groups to review with a box that ticks them all.
+fn risk_sections(ui: &mut egui::Ui, english: bool, groups: &mut [Group], expanded: &mut HashSet<Category>) {
     let split = groups.iter().position(|group| group.risk() != Risk::Normal).unwrap_or(groups.len());
     let (safe, review) = groups.split_at_mut(split);
+    if safe.is_empty() && review.is_empty() {
+        ui.add_space(6.0);
+        notice(ui, Tone::Success, tr(english, "Không tìm thấy gì cần dọn ở bước này.", "Nothing to clean in this step."));
+        return;
+    }
     if !safe.is_empty() {
-        section_title(ui, tr(english, "An toàn — đã chọn sẵn", "Safe — chosen for you"), SUCCESS);
-        ui.label(
-            RichText::new(tr(
+        risk_header(ui, SUCCESS, tr(english, "An toàn — đã chọn sẵn", "Safe — chosen for you"), None);
+        group_list(ui, english, safe, expanded);
+        footnote(
+            ui,
+            tr(
                 english,
-                "Cache và tệp tạm được nhận diện rõ, ứng dụng sẽ tự tạo lại khi cần.",
+                "Cache và tệp tạm được nhận diện rõ, ứng dụng tự tạo lại khi cần.",
                 "Recognized caches and temporary files that apps rebuild when needed.",
-            ))
-            .small()
-            .color(MUTED),
+            ),
         );
-        group_rows(ui, english, safe, salt);
     }
     if !review.is_empty() {
         let mut all = review.iter().all(|group| group.chosen);
-        ui.horizontal(|ui| {
-            section_title(ui, tr(english, "Nên xem lại — chưa chọn", "Review — not chosen"), risk_color(Risk::Warning));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.checkbox(&mut all, tr(english, "Dọn cả nhóm này", "Clean this whole group")).changed() {
-                    for group in review.iter_mut() {
-                        group.chosen = all;
-                    }
-                }
-            });
-        });
-        ui.label(
-            RichText::new(tr(
+        let label = tr(english, "Chọn tất cả", "Choose all");
+        if risk_header(ui, WARNING, tr(english, "Nên xem lại — chưa chọn", "Review — not chosen"), Some((&mut all, label))) {
+            for group in review.iter_mut() {
+                group.chosen = all;
+            }
+        }
+        group_list(ui, english, review, expanded);
+        footnote(
+            ui,
+            tr(
                 english,
-                "Thường xóa được, nhưng có thể chứa thứ bạn còn cần (bộ cài, log, bản lưu trữ Xcode, model AI, môi trường Python…). Hãy mở xem trước khi chọn.",
-                "Usually fine to delete, but may hold something you still need (installers, logs, Xcode archives, AI models, Python environments…). Take a look first.",
-            ))
-            .small()
-            .color(MUTED),
+                "Thường xóa được, nhưng có thể chứa thứ bạn còn cần (bộ cài, log, bản lưu trữ Xcode, model AI, môi trường Python…). Bấm vào một dòng để xem trước khi chọn.",
+                "Usually fine to delete, but may hold something you still need (installers, logs, Xcode archives, AI models, Python environments…). Click a row to look first.",
+            ),
         );
-        group_rows(ui, english, review, salt);
-    }
-    if groups_empty(safe, review) {
-        notice(ui, Tone::Success, tr(english, "Không tìm thấy gì cần dọn ở bước này.", "Nothing to clean in this step."));
     }
 }
 
-fn groups_empty(safe: &[Group], review: &[Group]) -> bool {
-    safe.is_empty() && review.is_empty()
+/// A path with the home folder written as "~".
+fn display_path(path: &std::path::Path) -> String {
+    match path.strip_prefix(platform::home()) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// A disk row: icon, name, second line, capacity bar, free space and an optional link on the
+/// right. Returns whether the link was clicked.
+pub(super) fn disk_row(
+    ui: &mut egui::Ui,
+    english: bool,
+    name: &str,
+    subtitle: &str,
+    drive: Option<&DriveInfo>,
+    action: Option<&str>,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+    icon(ui.painter(), rect, Icon::Disk, ACCENT);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let clicked = action.is_some_and(|label| ui.add(link_button(label)).clicked());
+        if let Some(drive) = drive {
+            let used = if drive.total > 0 { 1.0 - drive.free as f32 / drive.total as f32 } else { 0.0 };
+            let text = if english {
+                format!("{} free of {}", format_size(drive.free), format_size(drive.total))
+            } else {
+                format!("trống {} / {}", format_size(drive.free), format_size(drive.total))
+            };
+            ui.add_sized([128.0, 18.0], egui::Label::new(RichText::new(text).small().color(if used > 0.9 { DANGER } else { MUTED })));
+            capacity_bar(ui, used, 130.0, 6.0);
+        }
+        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(name).strong().color(TEXT));
+            ui.label(RichText::new(subtitle).small().color(MUTED));
+            ui.add_space(6.0);
+        });
+        clicked
+    })
+    .inner
 }
 
 impl CleanerApp {
     pub(super) fn wizard_page(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
-        page_header(
-            ui,
-            tr(english, "Dọn dẹp máy Mac", "Clean up your Mac"),
-            tr(
-                english,
-                "Đi qua từng bước: mục an toàn đã được chọn sẵn, bạn chỉ cần xem lại rồi bấm Dọn.",
-                "Go step by step: safe items are already chosen, just review them and press Clean.",
+        let (title, subtitle) = match self.wizard.step {
+            Step::Start => (
+                tr(english, "Dọn dẹp máy Mac", "Clean Up Your Mac"),
+                tr(
+                    english,
+                    "Chọn những gì cần dọn. Chưa có gì bị xóa cho tới khi bạn xác nhận.",
+                    "Choose what to clean. Nothing is deleted until you confirm.",
+                ),
             ),
-        );
+            Step::Scanning => (tr(english, "Đang quét…", "Scanning…"), ""),
+            Step::Temp => (
+                tr(english, "Tệp tạm & cache", "Temporary Files & Caches"),
+                tr(
+                    english,
+                    "Mục an toàn đã được chọn sẵn. Bấm vào một dòng để xem bên trong.",
+                    "Safe items are already chosen. Click a row to see what is inside.",
+                ),
+            ),
+            Step::Dev => (
+                tr(english, "Cho lập trình viên", "For Developers"),
+                tr(
+                    english,
+                    "Build, cache và dữ liệu Xcode được tạo lại hoặc tải lại khi cần.",
+                    "Builds, caches and Xcode data are rebuilt or downloaded again when needed.",
+                ),
+            ),
+            Step::Mac => (
+                tr(english, "Dọn macOS", "macOS Cleanup"),
+                tr(
+                    english,
+                    "Log và cache của chính macOS. macOS hỏi mật khẩu quản trị một lần.",
+                    "Logs and caches of macOS itself. macOS asks for an administrator password once.",
+                ),
+            ),
+            Step::Confirm => (tr(english, "Sẵn sàng dọn", "Ready to Clean"), tr(english, "Kiểm tra lại lần cuối.", "One last look.")),
+            Step::Running => (tr(english, "Đang dọn dẹp…", "Cleaning Up…"), ""),
+            Step::Report => (tr(english, "Đã dọn xong", "All Done"), ""),
+        };
+        page_header(ui, title, subtitle);
         self.stepper(ui);
-        ui.add_space(10.0);
-        if matches!(self.wizard.step, Step::Temp | Step::Dev | Step::Mac) {
-            // Keep Back / Next visible under long lists.
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                self.wizard_nav(ui);
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("wizard", self.wizard.step))
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| self.wizard_step(ui));
+        ui.add_space(12.0);
+        if matches!(self.wizard.step, Step::Scanning | Step::Running) {
+            egui::ScrollArea::vertical().id_salt(("wizard", self.wizard.step)).auto_shrink([false; 2]).show(ui, |ui| self.wizard_step(ui));
+            return;
+        }
+        // The action bar stays at the bottom, under long lists.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            self.wizard_actions(ui);
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                egui::ScrollArea::vertical().id_salt(("wizard", self.wizard.step)).auto_shrink([false; 2]).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(860.0));
+                    self.wizard_step(ui);
+                    ui.add_space(8.0);
                 });
             });
-        } else {
-            egui::ScrollArea::vertical().id_salt(("wizard", self.wizard.step)).auto_shrink([false; 2]).show(ui, |ui| self.wizard_step(ui));
-        }
+        });
     }
 
     fn wizard_step(&mut self, ui: &mut egui::Ui) {
-        let english = self.english;
         match self.wizard.step {
             Step::Start => self.wizard_start(ui),
             Step::Scanning => {
-                let title = tr(english, "Đang quét ổ đĩa…", "Scanning your drives…");
+                let title = tr(self.english, "Đang tìm tệp có thể dọn…", "Looking for things to clean…");
                 self.progress_card(ui, title);
             }
             Step::Temp => self.wizard_temp(ui),
@@ -422,198 +536,234 @@ impl CleanerApp {
         }
     }
 
-    fn stepper(&self, ui: &mut egui::Ui) {
+    fn step_label(&self, step: Step) -> &'static str {
         let english = self.english;
-        let steps = self.wizard.steps();
-        let current = steps.iter().position(|step| *step == self.wizard.shown_step()).unwrap_or(0);
-        ui.horizontal_wrapped(|ui| {
-            for (index, step) in steps.iter().enumerate() {
-                if index > 0 {
-                    ui.label(RichText::new("›").color(MUTED));
-                }
-                let label = match step {
-                    Step::Start => tr(english, "Chọn ổ đĩa", "Drives"),
-                    Step::Temp => tr(english, "Tệp tạm & cache", "Temp & cache"),
-                    Step::Dev => tr(english, "Lập trình viên", "Developer"),
-                    Step::Mac => tr(english, "macOS", "macOS"),
-                    Step::Confirm => tr(english, "Xác nhận", "Confirm"),
-                    _ => tr(english, "Báo cáo", "Report"),
-                };
-                let (fill, text) = match index.cmp(&current) {
-                    std::cmp::Ordering::Less => (SUCCESS, Color32::WHITE),
-                    std::cmp::Ordering::Equal => (ACCENT, Color32::WHITE),
-                    std::cmp::Ordering::Greater => (Color32::from_rgb(226, 231, 241), MUTED),
-                };
-                // Number and label stay together when the row wraps.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(7, 1)).show(
-                        ui,
-                        |ui| {
-                            ui.label(RichText::new((index + 1).to_string()).small().strong().color(text));
-                        },
-                    );
-                    ui.add(egui::Label::new(RichText::new(label).color(if index == current { TEXT } else { MUTED }).strong()).extend());
-                });
-            }
-        });
+        match step {
+            Step::Start | Step::Scanning => tr(english, "Chọn", "Choose"),
+            Step::Temp => tr(english, "Tệp tạm & cache", "Temp & cache"),
+            Step::Dev => tr(english, "Lập trình viên", "Developer"),
+            Step::Mac => "macOS",
+            Step::Confirm | Step::Running => tr(english, "Xác nhận", "Confirm"),
+            Step::Report => tr(english, "Báo cáo", "Report"),
+        }
     }
 
-    /// Back / next buttons under a review step, with the running total.
-    fn wizard_nav(&mut self, ui: &mut egui::Ui) {
+    /// One thin segment per step with its name under it. Earlier steps can be clicked.
+    fn stepper(&mut self, ui: &mut egui::Ui) {
+        let steps = self.wizard.steps();
+        let current = steps.iter().position(|step| *step == self.wizard.shown_step()).unwrap_or(0);
+        let can_go_back = !matches!(self.wizard.step, Step::Scanning | Step::Running | Step::Report);
+        let width = ui.available_width().min(860.0);
+        let gap = 6.0;
+        let segment = (width - gap * (steps.len() as f32 - 1.0)) / steps.len() as f32;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
+        let mut go_to = None;
+        for (index, step) in steps.iter().enumerate() {
+            let left = rect.left() + index as f32 * (segment + gap);
+            let bar = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(segment, 4.0));
+            let done = index < current;
+            let color = if index <= current { ACCENT } else { Color32::from_rgb(222, 222, 228) };
+            ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+            let text_color = match index.cmp(&current) {
+                std::cmp::Ordering::Less => TEXT,
+                std::cmp::Ordering::Equal => ACCENT,
+                std::cmp::Ordering::Greater => TERTIARY,
+            };
+            let area = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(segment, rect.height()));
+            let clickable = done && can_go_back;
+            let response = ui.interact(area, egui::Id::unique("wizard-step").with(index), egui::Sense::click());
+            let underline = clickable && response.hovered();
+            let galley = ui.painter().layout_no_wrap(self.step_label(*step).to_string(), egui::FontId::proportional(12.0), text_color);
+            let pos = egui::pos2(left, rect.top() + 9.0);
+            if underline {
+                ui.painter().hline(pos.x..=pos.x + galley.size().x, pos.y + galley.size().y, Stroke::new(1.0, text_color));
+            }
+            ui.painter().with_clip_rect(area).galley(pos, galley, text_color);
+            if clickable && response.clicked() {
+                go_to = Some(*step);
+            }
+        }
+        if let Some(step) = go_to {
+            self.wizard.step = step;
+        }
+    }
+
+    /// Buttons at the bottom of each step.
+    fn wizard_actions(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
-        egui::Frame::new()
-            .fill(Color32::WHITE)
-            .stroke(Stroke::new(1.0, CARD_STROKE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if ui.add(secondary_button(tr(english, "Quay lại", "Back"))).clicked() {
-                        self.wizard.move_by(-1);
+        let idle = self.idle();
+        action_bar(ui, |ui| match self.wizard.step {
+            Step::Start => {
+                ui.label(RichText::new(tr(english, "Thường mất dưới một phút.", "Usually takes less than a minute.")).small().color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(idle, primary_button(tr(english, "Bắt đầu quét", "Start Scan"))).clicked() {
+                        self.start_wizard_scan();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(primary_button(tr(english, "Tiếp tục", "Next"))).clicked() {
-                            self.wizard.move_by(1);
-                        }
-                        let bytes = format_size(self.wizard.chosen_bytes());
-                        ui.label(
-                            RichText::new(if english {
-                                format!("Chosen so far: about {bytes}")
-                            } else {
-                                format!("Đã chọn: khoảng {bytes}")
-                            })
-                            .strong()
-                            .color(TEXT),
-                        );
-                    });
                 });
-            });
+            }
+            Step::Temp | Step::Dev | Step::Mac => {
+                if ui.add(secondary_button(tr(english, "Quay lại", "Back"))).clicked() {
+                    self.wizard.move_by(-1);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(primary_button(tr(english, "Tiếp tục", "Continue"))).clicked() {
+                        self.wizard.move_by(1);
+                    }
+                    let bytes = format_size(self.wizard.chosen_bytes());
+                    ui.label(
+                        RichText::new(if english { format!("Chosen: about {bytes}") } else { format!("Đã chọn: khoảng {bytes}") })
+                            .color(MUTED),
+                    );
+                });
+            }
+            Step::Confirm => {
+                if ui.add(secondary_button(tr(english, "Quay lại", "Back"))).clicked() {
+                    self.wizard.move_by(-1);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let nothing = self.wizard.nothing_chosen();
+                    let label = tr(english, "Dọn ngay", "Clean Now");
+                    if ui.add_enabled(idle && !nothing, danger_button(label)).clicked() {
+                        self.start_wizard_clean();
+                    }
+                });
+            }
+            Step::Report => {
+                if ui.add(secondary_button(tr(english, "Xem lịch sử", "View History"))).clicked() {
+                    self.page = Page::History;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(idle, primary_button(tr(english, "Dọn lại từ đầu", "Start Over"))).clicked() {
+                        self.wizard.step = Step::Start;
+                        self.wizard.outcome = None;
+                    }
+                });
+            }
+            Step::Scanning | Step::Running => {}
+        });
     }
 
     // ------------------------------------------------------------------ start
 
     fn wizard_start(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
-        let idle = self.idle();
         let system = startup_disk();
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "1. Ổ đĩa cần quét", "1. Disks to scan")).size(18.0).strong().color(TEXT));
-            let system_info = self.drives.iter().find(|drive| drive.root == system).cloned();
-            ui.horizontal(|ui| {
-                let name = system_info.as_ref().map_or_else(|| "Macintosh HD".to_string(), DriveInfo::name);
-                ui.add_enabled(false, egui::Checkbox::new(&mut true, RichText::new(name).strong()));
-                ui.label(RichText::new(tr(english, "Ổ khởi động — thư mục người dùng", "Start-up disk — your home folder")).color(MUTED));
-                if let Some(drive) = system_info {
-                    drive_usage(ui, english, &drive);
-                }
+        let drives = self.drives.clone();
+        section_header(ui, tr(english, "Ổ đĩa", "Disks"));
+        let mut ticked = false;
+        list(ui, |list| {
+            let info = drives.iter().find(|drive| drive.root == system);
+            let name = info.map_or_else(|| "Macintosh HD".to_string(), DriveInfo::name);
+            list.row(|ui| {
+                disk_row(
+                    ui,
+                    english,
+                    &name,
+                    tr(english, "Ổ khởi động — quét thư mục người dùng của bạn", "Start-up disk — your home folder is scanned"),
+                    info,
+                    None,
+                )
             });
-            let drives = self.drives.clone();
-            let mut ticked = false;
             for (root, chosen) in &mut self.wizard.extra_drives {
-                ui.horizontal(|ui| {
-                    let drive = drives.iter().find(|drive| drive.root == *root);
-                    let name = drive.map_or_else(|| root.display().to_string(), DriveInfo::name);
-                    if ui.checkbox(chosen, RichText::new(name).strong()).changed() && *chosen {
+                let info = drives.iter().find(|drive| drive.root == *root);
+                let name = info.map_or_else(|| root.display().to_string(), DriveInfo::name);
+                list.row(|ui| {
+                    if ui.add(Check::new(chosen, "")).changed() && *chosen {
                         ticked = true;
                     }
-                    ui.label(RichText::new(tr(english, "Chỉ tìm build của dự án cũ", "Old project builds only")).color(MUTED));
-                    if let Some(drive) = drive {
-                        drive_usage(ui, english, drive);
-                    }
+                    disk_row(ui, english, &name, tr(english, "Chỉ tìm build của dự án cũ", "Old project builds only"), info, None);
                 });
-            }
-            if ticked {
-                self.wizard.dev = true;
-            }
-            if self.wizard.extra_drives.is_empty() {
-                ui.label(
-                    RichText::new(tr(english, "Không có ổ đĩa ngoài nào đang gắn.", "No other volumes are mounted.")).small().color(MUTED),
-                );
             }
         });
-        ui.add_space(10.0);
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "2. Nội dung cần dọn", "2. What to clean")).size(18.0).strong().color(TEXT));
-            ui.add_enabled(
-                false,
-                egui::Checkbox::new(&mut true, RichText::new(tr(english, "Tệp tạm & cache", "Temporary files & caches")).strong()),
-            );
-            ui.label(
-                RichText::new(tr(
+        if ticked {
+            self.wizard.dev = true;
+        }
+
+        section_header(ui, tr(english, "Nội dung cần dọn", "What to Clean"));
+        let wizard = &mut self.wizard;
+        let mut dev_changed = false;
+        list(ui, |list| {
+            list.titled_row(
+                RichText::new(tr(english, "Tệp tạm & cache", "Temporary files & caches")).color(TEXT),
+                tr(
                     english,
-                    "Cache trình duyệt và ứng dụng trong ~/Library/Caches, tệp tạm, log và báo cáo lỗi cũ, tệp .dmg/.pkg cũ trong Downloads, Thùng rác.",
-                    "Browser and app caches in ~/Library/Caches, temporary files, old logs and crash reports, old .dmg/.pkg files in Downloads, the Trash.",
-                ))
-                .small()
-                .color(MUTED),
+                    "Cache trình duyệt và ứng dụng, tệp tạm, log và báo cáo lỗi cũ, tệp .dmg/.pkg cũ trong Downloads, Thùng rác.",
+                    "Browser and app caches, temporary files, old logs and crash reports, old .dmg/.pkg files in Downloads, the Trash.",
+                ),
+                |ui| ui.label(RichText::new(tr(english, "Luôn bật", "Always on")).color(MUTED)),
             );
-            if ui.checkbox(&mut self.wizard.dev, RichText::new(tr(english, "Cho lập trình viên", "For developers")).strong()).changed()
-                && !self.wizard.dev
-            {
-                for (_, chosen) in &mut self.wizard.extra_drives {
-                    *chosen = false;
-                }
+            list.titled_row(
+                RichText::new(tr(english, "Cho lập trình viên", "For developers")).color(TEXT),
+                tr(
+                    english,
+                    "Xcode, Homebrew, npm, pip, CocoaPods, Cargo, Go…; node_modules, target, Pods, .venv trong dự án lâu không sửa; model AI; Docker.",
+                    "Xcode, Homebrew, npm, pip, CocoaPods, Cargo, Go…; node_modules, target, Pods, .venv in projects not changed for a while; AI models; Docker.",
+                ),
+                |ui| dev_changed = toggle(ui, &mut wizard.dev).changed(),
+            );
+            list.titled_row(
+                RichText::new(tr(english, "Dọn macOS", "macOS cleanup")).color(TEXT),
+                tr(
+                    english,
+                    "Log và báo cáo lỗi hệ thống, /Library/Caches, snapshot Time Machine trên máy, bộ cài macOS cũ. Cần mật khẩu quản trị.",
+                    "System logs and crash reports, /Library/Caches, local Time Machine snapshots, old macOS installers. Needs an administrator password.",
+                ),
+                |ui| toggle(ui, &mut wizard.mac),
+            );
+        });
+        if dev_changed && !wizard.dev {
+            for (_, chosen) in &mut wizard.extra_drives {
+                *chosen = false;
             }
-            ui.label(
-                RichText::new(tr(
-                    english,
-                    "Xcode DerivedData, Archives, simulator; Homebrew, npm, pip, CocoaPods, Gradle, Cargo, Go; node_modules, target, Pods, .venv… trong dự án lâu không sửa; model AI; Docker.",
-                    "Xcode DerivedData, Archives, simulators; Homebrew, npm, pip, CocoaPods, Gradle, Cargo, Go; node_modules, target, Pods, .venv… in projects not changed for a while; AI models; Docker.",
-                ))
-                .small()
-                .color(MUTED),
-            );
-            ui.checkbox(
-                &mut self.wizard.mac,
-                RichText::new(tr(english, "Dọn macOS (cần quyền quản trị)", "macOS cleanup (needs admin)")).strong(),
-            );
-            ui.label(
-                RichText::new(tr(
-                    english,
-                    "Log và báo cáo lỗi hệ thống, /Library/Caches, ảnh chụp nhanh Time Machine cục bộ, bộ cài macOS cũ. macOS sẽ hỏi mật khẩu một lần.",
-                    "System logs and crash reports, /Library/Caches, local Time Machine snapshots, old macOS installers. macOS asks for your password once.",
-                ))
-                .small()
-                .color(MUTED),
-            );
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(RichText::new(tr(english, "Tùy chọn nâng cao", "Advanced options")).color(ACCENT)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(tr(english, "Chỉ xóa tệp tạm không đổi trong ít nhất", "Only temp files unchanged for at least"));
-                    let label = |days: u64| if english { format!("{days} day(s)") } else { format!("{days} ngày") };
-                    egui::ComboBox::from_id_salt("wizard-temp-age").selected_text(label(self.wizard.temp_age)).show_ui(ui, |ui| {
-                        for days in TEMP_AGE_CHOICES {
-                            ui.selectable_value(&mut self.wizard.temp_age, days, label(days));
+        }
+
+        section_header(ui, tr(english, "Tùy chọn", "Options"));
+        list(ui, |list| {
+            list.titled_row(
+                RichText::new(tr(english, "Chỉ xóa tệp tạm không đổi trong", "Only temporary files unchanged for")).color(TEXT),
+                "",
+                |ui| {
+                    let label = |days: u64| {
+                        if english {
+                            format!("{days} day{}", if days == 1 { "" } else { "s" })
+                        } else {
+                            format!("{days} ngày")
                         }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tr(english, "Dự án được coi là cũ khi không sửa trong", "A project counts as old when unchanged for"));
+                    };
+                    egui::ComboBox::from_id_salt("wizard-temp-age").icon(popup_icon).selected_text(label(wizard.temp_age)).show_ui(
+                        ui,
+                        |ui| {
+                            for days in TEMP_AGE_CHOICES {
+                                ui.selectable_value(&mut wizard.temp_age, days, label(days));
+                            }
+                        },
+                    );
+                },
+            );
+            list.titled_row(
+                RichText::new(tr(english, "Dự án được coi là cũ khi không sửa trong", "A project is old when unchanged for")).color(TEXT),
+                "",
+                |ui| {
                     let label = |days: u64| if english { format!("{days}+ days") } else { format!("từ {days} ngày") };
-                    egui::ComboBox::from_id_salt("wizard-project-age").selected_text(label(self.wizard.project_age)).show_ui(ui, |ui| {
-                        for days in PROJECT_AGE_CHOICES {
-                            ui.selectable_value(&mut self.wizard.project_age, days, label(days));
-                        }
-                    });
-                });
-            });
+                    egui::ComboBox::from_id_salt("wizard-project-age").icon(popup_icon).selected_text(label(wizard.project_age)).show_ui(
+                        ui,
+                        |ui| {
+                            for days in PROJECT_AGE_CHOICES {
+                                ui.selectable_value(&mut wizard.project_age, days, label(days));
+                            }
+                        },
+                    );
+                },
+            );
         });
-        ui.add_space(10.0);
-        notice(
+        footnote(
             ui,
-            Tone::Info,
             tr(
                 english,
-                "Chưa có gì bị xóa ở bước này. Luôn bỏ qua: /System, /Applications, Keychain, Mail, Tin nhắn, iCloud Drive, tệp chỉ có trên cloud, thư viện Ảnh, cookie, mật khẩu và lịch sử duyệt web.",
-                "Nothing is deleted yet. Always left alone: /System, /Applications, keychains, Mail, Messages, iCloud Drive, cloud-only files, the Photos library, cookies, passwords and browsing history.",
+                "Luôn bỏ qua: /System, /Applications, Keychain, Mail, Tin nhắn, iCloud Drive, tệp chỉ có trên cloud, thư viện Ảnh, cookie, mật khẩu và lịch sử duyệt web.",
+                "Always left alone: /System, /Applications, keychains, Mail, Messages, iCloud Drive, cloud-only files, the Photos library, cookies, passwords and browsing history.",
             ),
         );
-        ui.add_space(10.0);
-        if ui.add_enabled(idle, primary_button(tr(english, "Bắt đầu quét", "Start scan"))).clicked() {
-            self.start_wizard_scan();
-        }
     }
 
     fn start_wizard_scan(&mut self) {
@@ -673,6 +823,7 @@ impl CleanerApp {
             self.say(Tone::Info, tr(english, "Đã dừng quét. Chưa có gì bị xóa.", "Scan stopped. Nothing was deleted."));
             return;
         }
+        wizard.expanded.clear();
         wizard.temp_groups = into_groups(found.temp);
         wizard.dev_groups = into_groups(found.dev);
         wizard.skipped_cloud = found.skipped_cloud;
@@ -686,244 +837,207 @@ impl CleanerApp {
         wizard.snapshots = found.snapshots;
         wizard.mac_selected = MacTask::ALL.map(MacTask::default_selected);
         wizard.step = Step::Temp;
-        let bytes = format_size(wizard.chosen_bytes());
-        self.say(
-            Tone::Success,
-            if english {
-                format!("Scan complete. Safe items are chosen: about {bytes}. Review each step, then clean.")
-            } else {
-                format!("Quét xong. Đã chọn sẵn mục an toàn: khoảng {bytes}. Hãy xem từng bước rồi dọn.")
-            },
-        );
+        // The review step itself says what was found; no extra message needed.
+        self.status = Status::Welcome;
     }
 
     // ---------------------------------------------------------- review steps
 
     fn wizard_temp(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "Tệp tạm & cache", "Temporary files & caches")).size(18.0).strong().color(TEXT));
-            risk_sections(ui, english, &mut self.wizard.temp_groups, "wizard-temp");
-            if self.wizard.bin.is_none() && platform::CAN_REVEAL {
-                section_title(ui, tr(english, "Thùng rác", "Trash"), risk_color(Risk::Warning));
-                ui.label(
-                    RichText::new(tr(
+        let wizard = &mut self.wizard;
+        risk_sections(ui, english, &mut wizard.temp_groups, &mut wizard.expanded);
+        match wizard.bin {
+            None if platform::CAN_REVEAL => {
+                section_header(ui, tr(english, "Thùng rác", "Trash"));
+                notice(
+                    ui,
+                    Tone::Info,
+                    tr(
                         english,
                         "Không đọc được Thùng rác. Cấp \"Toàn quyền truy cập ổ đĩa\" cho ứng dụng trong Cài đặt hệ thống › Quyền riêng tư & Bảo mật rồi quét lại.",
                         "The Trash could not be read. Give the app Full Disk Access in System Settings › Privacy & Security, then scan again.",
-                    ))
-                    .small()
-                    .color(MUTED),
+                    ),
                 );
             }
-            if let Some(bin) = self.wizard.bin.filter(|bin| bin.items > 0) {
-                section_title(ui, tr(english, "Thùng rác", "Trash"), risk_color(Risk::Warning));
-                let label = if english {
-                    format!("Empty the Trash ({} items, {})", bin.items, format_size(bin.bytes))
-                } else {
-                    format!("Làm trống Thùng rác ({} mục, {})", bin.items, format_size(bin.bytes))
+            Some(bin) if bin.items > 0 => {
+                risk_header(ui, WARNING, tr(english, "Thùng rác", "Trash"), None);
+                let count = match (english, bin.items) {
+                    (true, 1) => "1 item".to_string(),
+                    (true, items) => format!("{items} items"),
+                    (false, items) => format!("{items} mục"),
                 };
-                ui.checkbox(&mut self.wizard.empty_bin, label);
-                ui.label(
-                    RichText::new(tr(
-                        english,
-                        "Những thứ bạn đã chuyển vào Thùng rác trước đây trên mọi ổ đĩa sẽ mất hẳn.",
-                        "Things you moved to the Trash earlier, on every disk, are gone for good.",
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
+                list(ui, |list| {
+                    list.check_row(
+                        &mut wizard.empty_bin,
+                        tr(english, "Làm trống Thùng rác", "Empty the Trash"),
+                        tr(
+                            english,
+                            "Những thứ bạn đã chuyển vào Thùng rác trên mọi ổ đĩa sẽ mất hẳn.",
+                            "Things you moved to the Trash, on every disk, are gone for good.",
+                        ),
+                        RichText::new(format!("{count}   {}", format_size(bin.bytes))).color(TEXT),
+                    );
+                });
             }
-            if self.wizard.skipped_cloud > 0 {
-                let skipped = self.wizard.skipped_cloud;
-                ui.label(
-                    RichText::new(if english {
-                        format!("{skipped} cloud-only or system files were left out.")
-                    } else {
-                        format!("Đã bỏ qua {skipped} tệp chỉ có trên cloud hoặc tệp hệ thống.")
-                    })
-                    .small()
-                    .color(MUTED),
-                );
-            }
-        });
+            _ => {}
+        }
+        if wizard.skipped_cloud > 0 {
+            let skipped = wizard.skipped_cloud;
+            footnote(
+                ui,
+                &if english {
+                    format!("{skipped} cloud-only files were left out.")
+                } else {
+                    format!("Đã bỏ qua {skipped} tệp chỉ có trên cloud.")
+                },
+            );
+        }
     }
 
     fn wizard_dev(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "Cho lập trình viên", "For developers")).size(18.0).strong().color(TEXT));
-            let drives: Vec<String> = project_roots(&self.wizard.extra_drives).iter().map(|root| root.display().to_string()).collect();
-            let days = self.wizard.project_age;
-            ui.label(
-                RichText::new(if english {
-                    format!(
-                        "Build folders of projects not changed for {days}+ days on {}, plus global tool caches. They are rebuilt or downloaded again when needed.",
-                        drives.join(", ")
-                    )
-                } else {
-                    format!(
-                        "Thư mục build của dự án không sửa từ {days} ngày trên {}, cùng cache toàn cục của công cụ. Chúng được tạo lại hoặc tải lại khi cần.",
-                        drives.join(", ")
-                    )
-                })
-                .small()
-                .color(MUTED),
-            );
-            risk_sections(ui, english, &mut self.wizard.dev_groups, "wizard-dev");
-        });
-        if self.wizard.simulators {
-            ui.add_space(10.0);
-            card(ui, |ui| {
-                ui.label(RichText::new(tr(english, "Simulator Xcode", "Xcode simulators")).size(18.0).strong().color(TEXT));
-                ui.checkbox(
-                    &mut self.wizard.delete_simulators,
+        let wizard = &mut self.wizard;
+        let roots: Vec<String> = project_roots(&wizard.extra_drives).iter().map(|root| display_path(root)).collect();
+        let days = wizard.project_age;
+        ui.label(
+            RichText::new(if english {
+                format!("Project build folders unchanged for {days}+ days in {}, plus global tool caches.", roots.join(", "))
+            } else {
+                format!("Thư mục build của dự án không sửa từ {days} ngày trong {}, cùng cache toàn cục của công cụ.", roots.join(", "))
+            })
+            .color(MUTED),
+        );
+        risk_sections(ui, english, &mut wizard.dev_groups, &mut wizard.expanded);
+        if wizard.simulators {
+            section_header(ui, "Xcode");
+            list(ui, |list| {
+                list.check_row(
+                    &mut wizard.delete_simulators,
                     tr(english, "Xóa simulator không còn dùng được", "Delete simulators that can no longer run"),
-                );
-                ui.label(
-                    RichText::new(tr(
+                    tr(
                         english,
-                        "Dùng xcrun simctl delete unavailable: chỉ xóa simulator của phiên bản iOS/watchOS đã gỡ khỏi Xcode.",
-                        "Uses xcrun simctl delete unavailable: only removes simulators whose iOS/watchOS runtime is no longer installed.",
-                    ))
-                    .small()
-                    .color(MUTED),
+                        "xcrun simctl delete unavailable — chỉ xóa simulator của phiên bản iOS/watchOS đã gỡ khỏi Xcode.",
+                        "xcrun simctl delete unavailable — only removes simulators whose runtime is no longer installed.",
+                    ),
+                    "",
                 );
             });
         }
-        ui.add_space(10.0);
-        card(ui, |ui| {
-            ui.label(RichText::new("Docker").size(18.0).strong().color(TEXT));
-            match &self.wizard.docker {
-                Some(Ok(usage)) => {
-                    for row in usage {
-                        ui.label(
-                            RichText::new(if english {
-                                format!("{}: {} ({} reclaimable)", row.kind, row.size, row.reclaimable)
-                            } else {
-                                format!("{}: {} (thu hồi được {})", row.kind, row.size, row.reclaimable)
-                            })
-                            .small()
-                            .color(MUTED),
-                        );
-                    }
+        section_header(ui, "Docker");
+        match &wizard.docker {
+            Some(Ok(usage)) => {
+                list(ui, |list| {
                     for (index, task) in DockerTask::ALL.into_iter().enumerate() {
-                        let mut text = RichText::new(task.title(english)).color(TEXT);
-                        if task.risky() {
-                            text = text.color(DANGER);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.wizard.docker_selected[index], text).on_hover_text(task.description(english));
-                            if !task.default_selected() {
-                                ui.label(RichText::new(risk_label(Risk::Warning, english)).small().color(risk_color(Risk::Warning)));
-                            }
-                        });
+                        let title = RichText::new(task.title(english)).color(if task.risky() { DANGER } else { TEXT });
+                        let right = if task.default_selected() {
+                            RichText::new("")
+                        } else {
+                            RichText::new(risk_label(Risk::Warning, english)).small().color(WARNING)
+                        };
+                        list.check_row(&mut wizard.docker_selected[index], title, "", right).on_hover_text(task.description(english));
                     }
-                    ui.label(
-                        RichText::new(tr(
-                            english,
-                            "Dùng lệnh docker … prune, nên mọi thứ container còn dùng được giữ lại. Volume có thể chứa dữ liệu (ví dụ cơ sở dữ liệu) không tải lại được.",
-                            "Uses docker … prune, so anything a container still uses is kept. Volumes can hold data (for example databases) that cannot be downloaded again.",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                }
-                Some(Err(DockerError::NotInstalled)) | None => {
-                    ui.label(
-                        RichText::new(tr(english, "Không tìm thấy Docker trên máy này.", "Docker was not found on this Mac.")).color(MUTED),
-                    );
-                }
-                Some(Err(DockerError::Failed(_))) => {
-                    notice(
-                        ui,
-                        Tone::Info,
+                });
+                let summary: Vec<String> = usage
+                    .iter()
+                    .map(|row| {
+                        if english {
+                            format!("{} {} ({} reclaimable)", row.kind, row.size, row.reclaimable)
+                        } else {
+                            format!("{} {} (thu hồi được {})", row.kind, row.size, row.reclaimable)
+                        }
+                    })
+                    .collect();
+                footnote(
+                    ui,
+                    &format!(
+                        "{} — {}",
+                        summary.join(" • "),
                         tr(
                             english,
-                            "Docker chưa chạy. Mở Docker Desktop rồi quét lại nếu muốn dọn Docker.",
-                            "Docker is not running. Start Docker Desktop and scan again to clean Docker.",
-                        ),
-                    );
-                }
+                            "dùng docker … prune, nên mọi thứ container còn dùng được giữ lại. Volume có thể chứa dữ liệu không tải lại được.",
+                            "uses docker … prune, so anything a container still uses is kept. Volumes can hold data that cannot be downloaded again.",
+                        )
+                    ),
+                );
             }
-        });
+            Some(Err(DockerError::NotInstalled)) | None => {
+                list(ui, |list| {
+                    list.row(|ui| {
+                        ui.label(
+                            RichText::new(tr(english, "Không tìm thấy Docker trên máy này.", "Docker was not found on this Mac."))
+                                .color(MUTED),
+                        )
+                    });
+                });
+            }
+            Some(Err(DockerError::Failed(_))) => {
+                notice(
+                    ui,
+                    Tone::Info,
+                    tr(
+                        english,
+                        "Docker chưa chạy. Mở Docker Desktop rồi quét lại nếu muốn dọn Docker.",
+                        "Docker is not running. Start Docker Desktop and scan again to clean Docker.",
+                    ),
+                );
+            }
+        }
     }
 
     fn wizard_mac(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "Dọn macOS (quản trị)", "macOS cleanup (admin)")).size(18.0).strong().color(TEXT));
-            ui.label(
-                RichText::new(tr(
-                    english,
-                    "Log, cache và tệp tạm của chính macOS. Khi dọn, macOS hỏi mật khẩu quản trị một lần cho mọi mục đã chọn.",
-                    "Logs, caches and temporary files of macOS itself. When cleaning, macOS asks for an administrator password once for everything chosen.",
-                ))
-                .small()
-                .color(MUTED),
-            );
-            if !cfg!(target_os = "macos") {
-                notice(ui, Tone::Warning, tr(english, "Chỉ chạy được trên macOS.", "Only works on macOS."));
+        if !cfg!(target_os = "macos") {
+            notice(ui, Tone::Warning, tr(english, "Chỉ chạy được trên macOS.", "Only works on macOS."));
+        }
+        let wizard = &mut self.wizard;
+        for safe in [true, false] {
+            if safe {
+                risk_header(ui, SUCCESS, tr(english, "An toàn — đã chọn sẵn", "Safe — chosen for you"), None);
+            } else {
+                risk_header(ui, WARNING, tr(english, "Nên xem lại — chưa chọn", "Review — not chosen"), None);
             }
-            for safe in [true, false] {
-                if safe {
-                    section_title(ui, tr(english, "An toàn — đã chọn sẵn", "Safe — chosen for you"), SUCCESS);
-                } else {
-                    section_title(ui, tr(english, "Nên xem lại — chưa chọn", "Review — not chosen"), risk_color(Risk::Warning));
-                    ui.label(
-                        RichText::new(tr(
-                            english,
-                            "Có thể làm ứng dụng chậm lần đầu mở lại, xóa điểm khôi phục Time Machine cục bộ hoặc bộ cài macOS bạn định dùng. Đọc kỹ mô tả trước khi chọn.",
-                            "May make apps slower the first time they open again, remove local Time Machine restore points or a macOS installer you meant to use. Read each description first.",
-                        ))
-                        .small()
-                        .color(MUTED),
+            list(ui, |list| {
+                for (index, task) in MacTask::ALL.into_iter().enumerate() {
+                    if task.default_selected() != safe {
+                        continue;
+                    }
+                    let estimate = match wizard.estimates.as_ref().map(|list| list[index]) {
+                        None => String::new(),
+                        Some(Some(0)) => tr(english, "không có", "none").to_string(),
+                        Some(Some(bytes)) => {
+                            if english {
+                                format!("about {}", format_size(bytes))
+                            } else {
+                                format!("khoảng {}", format_size(bytes))
+                            }
+                        }
+                        Some(None) if task == MacTask::LocalSnapshots => match wizard.snapshots {
+                            Some(count) if english => format!("{count} snapshot{}", if count == 1 { "" } else { "s" }),
+                            Some(count) => format!("{count} snapshot"),
+                            None => tr(english, "không rõ", "unknown").to_string(),
+                        },
+                        Some(None) => tr(english, "đo khi chạy", "measured when run").to_string(),
+                    };
+                    list.check_row(
+                        &mut wizard.mac_selected[index],
+                        RichText::new(task.title(english)).color(TEXT),
+                        task.description(english),
+                        RichText::new(estimate).color(MUTED),
                     );
                 }
-                for (index, task) in MacTask::ALL.into_iter().enumerate() {
-                    if task.default_selected() == safe {
-                        self.mac_task_row(ui, index, task);
-                        ui.add_space(4.0);
-                    }
-                }
-            }
-        });
-    }
-
-    fn mac_task_row(&mut self, ui: &mut egui::Ui, index: usize, task: MacTask) {
-        let english = self.english;
-        let wizard = &mut self.wizard;
-        egui::Frame::new()
-            .fill(if wizard.mac_selected[index] { ACCENT_SOFT } else { Color32::WHITE })
-            .stroke(Stroke::new(1.0, CARD_STROKE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut wizard.mac_selected[index], RichText::new(task.title(english)).strong().color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let estimate = match wizard.estimates.as_ref().map(|list| list[index]) {
-                            None => String::new(),
-                            Some(Some(bytes)) => {
-                                if english {
-                                    format!("About {}", format_size(bytes))
-                                } else {
-                                    format!("Khoảng {}", format_size(bytes))
-                                }
-                            }
-                            Some(None) if task == MacTask::LocalSnapshots => match wizard.snapshots {
-                                Some(count) if english => format!("{count} snapshot(s)"),
-                                Some(count) => format!("{count} ảnh chụp"),
-                                None => tr(english, "Không rõ", "Unknown").to_string(),
-                            },
-                            Some(None) => tr(english, "Đo khi có quyền quản trị", "Measured with admin rights").to_string(),
-                        };
-                        ui.label(RichText::new(estimate).color(MUTED));
-                    });
-                });
-                ui.label(RichText::new(task.description(english)).small().color(MUTED));
             });
+            if !safe {
+                footnote(
+                    ui,
+                    tr(
+                        english,
+                        "Có thể làm ứng dụng chậm lần đầu mở lại, xóa điểm khôi phục Time Machine cục bộ hoặc bộ cài macOS bạn định dùng.",
+                        "May make apps slower the first time they open again, or remove local Time Machine restore points or a macOS installer you meant to use.",
+                    ),
+                );
+            }
+        }
     }
 
     // --------------------------------------------------------------- confirm
@@ -949,16 +1063,16 @@ impl CleanerApp {
                 format!("{} • {}", count_text(count), format_size(bytes)),
             ));
         }
+        if wizard.simulators_chosen() {
+            rows.push((
+                tr(english, "Simulator Xcode", "Xcode simulators").into(),
+                tr(english, "xóa simulator không còn dùng", "delete unavailable").into(),
+            ));
+        }
         let docker_tasks = wizard.docker_tasks();
         if !docker_tasks.is_empty() {
             let names: Vec<&str> = docker_tasks.iter().map(|task| task.title(english)).collect();
             rows.push(("Docker".into(), names.join(", ")));
-        }
-        if wizard.simulators_chosen() {
-            rows.push((
-                tr(english, "Simulator Xcode", "Xcode simulators").into(),
-                tr(english, "xóa simulator không còn dùng được", "delete unavailable simulators").into(),
-            ));
         }
         let mac_tasks = wizard.mac_tasks();
         if !mac_tasks.is_empty() {
@@ -971,30 +1085,17 @@ impl CleanerApp {
             };
             rows.push((tr(english, "Dọn macOS (quản trị)", "macOS cleanup (admin)").into(), text));
         }
-        let total = wizard.chosen_bytes();
-        let nothing = total == 0 && docker_tasks.is_empty() && mac_tasks.is_empty() && !wizard.simulators_chosen();
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "Sẵn sàng dọn", "Ready to clean")).size(18.0).strong().color(TEXT));
-            ui.label(
-                RichText::new(if english {
-                    format!("About {} will be freed.", format_size(total))
-                } else {
-                    format!("Sẽ giải phóng khoảng {}.", format_size(total))
-                })
-                .size(16.0)
-                .color(ACCENT),
-            );
-            ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format_size(wizard.chosen_bytes())).size(30.0).strong().color(TEXT));
+            ui.label(RichText::new(tr(english, "sẽ được giải phóng (ước tính)", "will be freed (estimate)")).color(MUTED));
+        });
+        ui.add_space(4.0);
+        list(ui, |list| {
             for (label, value) in &rows {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(value).color(MUTED));
-                    });
-                });
+                list.titled_row(RichText::new(label).color(TEXT), "", |ui| ui.label(RichText::new(value).color(MUTED)));
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         notice(
             ui,
             Tone::Warning,
@@ -1016,15 +1117,6 @@ impl CleanerApp {
                 ),
             );
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.add(secondary_button(tr(english, "Quay lại", "Back"))).clicked() {
-                self.wizard.move_by(-1);
-            }
-            if ui.add_enabled(self.idle() && !nothing, danger_button(tr(english, "Dọn ngay", "Clean now"))).clicked() {
-                self.start_wizard_clean();
-            }
-        });
     }
 
     fn start_wizard_clean(&mut self) {
@@ -1095,10 +1187,9 @@ impl CleanerApp {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(tr(english, "Đang dọn dẹp…", "Cleaning up…")).size(17.0).strong().color(TEXT));
+                let current = self.progress.current.lock().map(|current| current.clone()).unwrap_or_default();
+                ui.label(RichText::new(current).strong().color(TEXT));
             });
-            let current = self.progress.current.lock().map(|current| current.clone()).unwrap_or_default();
-            ui.label(RichText::new(current).color(MUTED));
             ui.label(
                 RichText::new(tr(
                     english,
@@ -1111,74 +1202,48 @@ impl CleanerApp {
         });
     }
 
-    pub(super) fn wizard_done(&mut self, outcome: Outcome) {
-        let english = self.english;
-        self.drives = platform::drives();
-        self.history_loaded = false;
-        let wizard = &mut self.wizard;
-        wizard.free_after = platform::free_space(&startup_disk());
-        // Drop what was deleted so a second run does not offer it again.
-        let deleted: HashSet<PathBuf> = outcome.temp.deleted.iter().chain(&outcome.dev.deleted).cloned().collect();
-        for group in wizard.temp_groups.iter_mut().chain(&mut wizard.dev_groups) {
-            group.items.retain(|item| !deleted.contains(&item.path));
-        }
-        let freed = format_size(outcome.freed());
-        let tone = if outcome.failed() > 0 || matches!(outcome.mac, Some(Err(_))) { Tone::Warning } else { Tone::Success };
-        wizard.outcome = Some(outcome);
-        wizard.step = Step::Report;
-        self.say(tone, if english { format!("Cleanup finished: {freed} freed.") } else { format!("Dọn xong: đã giải phóng {freed}.") });
-    }
-
     // ---------------------------------------------------------------- report
 
     fn wizard_report(&mut self, ui: &mut egui::Ui) {
         let english = self.english;
         if let Some(outcome) = &self.wizard.outcome {
             let wizard = &self.wizard;
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    icon_badge(ui, Tone::Success, 20.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(if english {
-                                format!("{} freed", format_size(outcome.freed()))
-                            } else {
-                                format!("Đã giải phóng {}", format_size(outcome.freed()))
-                            })
-                            .size(24.0)
-                            .strong()
-                            .color(TEXT),
-                        );
-                        let deleted = outcome.deleted();
-                        ui.label(
-                            RichText::new(if english {
-                                format!("{deleted} files and folders deleted")
-                            } else {
-                                format!("Đã xóa {deleted} tệp và thư mục")
-                            })
-                            .color(MUTED),
-                        );
-                    });
-                });
-                if let (Some(before), Some(after)) = (wizard.free_before, wizard.free_after) {
+            ui.horizontal(|ui| {
+                icon_badge(ui, if outcome.failed() > 0 { Tone::Warning } else { Tone::Success }, 18.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new(if english {
-                            format!("Free space on Macintosh HD: {} before, {} now", format_size(before), format_size(after))
+                            format!("{} freed", format_size(outcome.freed()))
                         } else {
-                            format!("Dung lượng trống Macintosh HD: trước {}, giờ {}", format_size(before), format_size(after))
+                            format!("Đã giải phóng {}", format_size(outcome.freed()))
                         })
+                        .size(24.0)
                         .strong()
-                        .color(SUCCESS),
+                        .color(TEXT),
                     );
-                }
-                ui.add_space(6.0);
-                let row = |ui: &mut egui::Ui, label: &str, value: String| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).color(TEXT));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(value).color(MUTED));
-                        });
-                    });
+                    let deleted = outcome.deleted();
+                    let mut line = if english {
+                        format!("{deleted} files and folders deleted")
+                    } else {
+                        format!("Đã xóa {deleted} tệp và thư mục")
+                    };
+                    if let (Some(before), Some(after)) = (wizard.free_before, wizard.free_after) {
+                        line += &if english {
+                            format!(" • Macintosh HD: {} free before, {} now", format_size(before), format_size(after))
+                        } else {
+                            format!(" • Macintosh HD: trống {} trước, giờ {}", format_size(before), format_size(after))
+                        };
+                    }
+                    ui.label(RichText::new(line).color(MUTED));
+                });
+            });
+
+            section_header(ui, tr(english, "Chi tiết", "Details"));
+            let mut errors: Vec<String> = Vec::new();
+            list(ui, |list| {
+                let mut row = |label: &str, value: String| {
+                    list.titled_row(RichText::new(label).color(TEXT), "", |ui| ui.label(RichText::new(value).color(MUTED)));
                 };
                 let deleted_text = |report: &DeleteReport| {
                     let count = report.deleted.len();
@@ -1188,166 +1253,130 @@ impl CleanerApp {
                         format!("{count} mục • {}", format_size(report.freed))
                     }
                 };
-                row(ui, tr(english, "Tệp tạm & cache", "Temporary files & caches"), deleted_text(&outcome.temp));
+                row(tr(english, "Tệp tạm & cache", "Temporary files & caches"), deleted_text(&outcome.temp));
                 if wizard.dev {
-                    row(ui, tr(english, "Cho lập trình viên", "For developers"), deleted_text(&outcome.dev));
+                    row(tr(english, "Cho lập trình viên", "For developers"), deleted_text(&outcome.dev));
                 }
                 if let Some((result, _)) = &outcome.bin {
                     let value = match result {
                         EmptyOutcome::Emptied => format_size(outcome.bin_freed()),
-                        EmptyOutcome::Failed(error) => format!("{} ({error})", tr(english, "lỗi", "error")),
+                        EmptyOutcome::Failed(error) => {
+                            errors.push(format!("{}: {error}", tr(english, "Thùng rác", "Trash")));
+                            tr(english, "lỗi", "failed").into()
+                        }
                         EmptyOutcome::Unsupported => tr(english, "không hỗ trợ", "not supported").into(),
                     };
-                    row(ui, tr(english, "Thùng rác", "Trash"), value);
+                    row(tr(english, "Thùng rác", "Trash"), value);
                 }
                 match &outcome.simulators {
                     None => {}
-                    Some(Ok(())) => row(ui, tr(english, "Simulator Xcode", "Xcode simulators"), tr(english, "đã dọn", "cleaned").into()),
+                    Some(Ok(())) => row(tr(english, "Simulator Xcode", "Xcode simulators"), tr(english, "đã dọn", "cleaned").into()),
                     Some(Err(error)) => {
-                        row(ui, tr(english, "Simulator Xcode", "Xcode simulators"), format!("{} ({error})", tr(english, "lỗi", "error")))
+                        errors.push(format!("{}: {error}", tr(english, "Simulator Xcode", "Xcode simulators")));
+                        row(tr(english, "Simulator Xcode", "Xcode simulators"), tr(english, "lỗi", "failed").into());
                     }
                 }
                 if !outcome.docker.is_empty() {
-                    row(ui, "Docker", format_size(outcome.docker_freed()));
+                    row("Docker", format_size(outcome.docker_freed()));
+                    for result in outcome.docker.iter().filter(|result| result.error.is_some()) {
+                        errors.push(format!("Docker {}: {}", result.task.title(english), result.error.clone().unwrap_or_default()));
+                    }
                 }
+                let mac = tr(english, "Dọn macOS", "macOS cleanup");
                 match &outcome.mac {
                     None => {}
                     Some(Ok(results)) => {
-                        row(ui, tr(english, "Dọn macOS", "macOS cleanup"), format_size(outcome.mac_freed()));
+                        row(mac, format_size(outcome.mac_freed()));
                         for result in results.iter().filter(|result| result.error.is_some()) {
-                            let error = result.error.clone().unwrap_or_default();
-                            ui.label(RichText::new(format!("• {}: {error}", result.task.title(english))).small().color(DANGER));
+                            errors.push(format!("{}: {}", result.task.title(english), result.error.clone().unwrap_or_default()));
                         }
                     }
-                    Some(Err(admin::RunError::Cancelled)) => row(
-                        ui,
-                        tr(english, "Dọn macOS", "macOS cleanup"),
-                        tr(english, "bạn đã hủy hộp thoại mật khẩu", "the password prompt was cancelled").into(),
-                    ),
+                    Some(Err(admin::RunError::Cancelled)) => {
+                        row(mac, tr(english, "bạn đã hủy hộp thoại mật khẩu", "the password prompt was cancelled").into())
+                    }
                     Some(Err(admin::RunError::Failed(error))) => {
-                        row(ui, tr(english, "Dọn macOS", "macOS cleanup"), format!("{} ({error})", tr(english, "lỗi", "error")))
+                        errors.push(format!("{mac}: {error}"));
+                        row(mac, tr(english, "lỗi", "failed").into());
                     }
                 }
-                for result in outcome.docker.iter().filter(|result| result.error.is_some()) {
-                    let error = result.error.clone().unwrap_or_default();
-                    ui.label(RichText::new(format!("• Docker {}: {error}", result.task.title(english))).small().color(DANGER));
-                }
-                let failed = outcome.failed();
-                if failed > 0 {
-                    ui.add_space(4.0);
-                    notice(
-                        ui,
-                        Tone::Warning,
-                        if english {
-                            format!("{failed} files could not be deleted (in use or access denied). Quit the apps using them and run the cleanup again.")
-                        } else {
-                            format!("{failed} tệp không xóa được (đang được dùng hoặc không có quyền). Hãy đóng ứng dụng liên quan rồi dọn lại.")
-                        },
-                    );
-                }
-                ui.add_space(6.0);
             });
-            ui.add_space(8.0);
-        }
-        ui.horizontal(|ui| {
-            if ui.add_enabled(self.idle(), primary_button(tr(english, "Dọn lại từ đầu", "Start over"))).clicked() {
-                self.wizard.step = Step::Start;
-                self.wizard.outcome = None;
+            let failed = outcome.failed();
+            if failed > 0 {
+                errors.insert(
+                    0,
+                    if english {
+                        format!("{failed} files could not be deleted (in use or access denied). Quit the apps using them and run the cleanup again.")
+                    } else {
+                        format!("{failed} tệp không xóa được (đang được dùng hoặc không có quyền). Hãy thoát ứng dụng liên quan rồi dọn lại.")
+                    },
+                );
             }
-            if ui.add(secondary_button(tr(english, "Xem lịch sử dọn dẹp", "See cleanup history"))).clicked() {
-                self.page = Page::History;
+            for error in errors {
+                ui.add_space(6.0);
+                notice(ui, Tone::Warning, error);
+            }
+        }
+
+        section_header(ui, tr(english, "Muốn trống thêm?", "Want More Space?"));
+        let mut go_to = None;
+        let mut storage = false;
+        list(ui, |list| {
+            if list.link_row(
+                tr(english, "Tìm tệp lớn & trùng lặp", "Find large & duplicate files"),
+                tr(
+                    english,
+                    "Video, ảnh đĩa và bản sao giống hệt nhau trong thư mục bạn chọn.",
+                    "Videos, disk images and identical copies in a folder you pick.",
+                ),
+            ) {
+                go_to = Some(Page::Find);
+            }
+            if list.link_row(
+                tr(english, "Xem ứng dụng chiếm nhiều chỗ", "See which apps take the most space"),
+                tr(english, "Chuyển ứng dụng không dùng vào Thùng rác.", "Move apps you no longer use to the Trash."),
+            ) {
+                go_to = Some(Page::Apps);
+            }
+            if list.link_row(
+                tr(english, "Xem thư mục nào lớn nhất", "See which folders are biggest"),
+                tr(english, "Phân tích dung lượng theo thư mục, chỉ đọc.", "Folder-by-folder disk usage, read only."),
+            ) {
+                go_to = Some(Page::Space);
+            }
+            if platform::CAN_REVEAL
+                && list.link_row(
+                    tr(english, "Mở Cài đặt › Lưu trữ của macOS", "Open macOS Settings › Storage"),
+                    tr(
+                        english,
+                        "Tối ưu hóa dung lượng, lưu trong iCloud, tệp đính kèm Mail, bản sao lưu iPhone.",
+                        "Optimize Storage, Store in iCloud, Mail attachments, iPhone backups.",
+                    ),
+                )
+            {
+                storage = true;
             }
         });
-        ui.add_space(14.0);
-        self.more_tools(ui);
+        if let Some(page) = go_to {
+            self.page = page;
+        }
+        if storage {
+            platform::open("x-apple.systempreferences:com.apple.settings.Storage");
+        }
     }
 
-    /// Features outside the wizard, offered once it has finished.
-    fn more_tools(&mut self, ui: &mut egui::Ui) {
-        let english = self.english;
-        ui.label(
-            RichText::new(tr(english, "Muốn trống thêm? Dùng các công cụ khác", "Want more space? Try the other tools"))
-                .size(18.0)
-                .strong()
-                .color(TEXT),
-        );
-        ui.label(
-            RichText::new(tr(
-                english,
-                "Những việc này cần bạn tự quyết định từng mục, nên không nằm trong trình dọn tự động.",
-                "These need you to decide item by item, so they are not part of the automatic cleanup.",
-            ))
-            .color(MUTED),
-        );
-        ui.add_space(6.0);
-        let tools = [
-            (
-                Page::Find,
-                tr(english, "Tệp lớn & tệp trùng lặp", "Large & duplicate files"),
-                tr(
-                    english,
-                    "Tìm video, ảnh đĩa, bản sao giống hệt nhau trong thư mục bạn chọn.",
-                    "Find videos, disk images and identical copies in a folder you pick.",
-                ),
-            ),
-            (
-                Page::Apps,
-                tr(english, "Ứng dụng đã cài", "Installed apps"),
-                tr(
-                    english,
-                    "Xếp ứng dụng theo dung lượng và chuyển app không dùng vào Thùng rác.",
-                    "Sort apps by size and move the ones you no longer use to the Trash.",
-                ),
-            ),
-            (
-                Page::Space,
-                tr(english, "Dung lượng ổ đĩa", "Disk usage"),
-                tr(english, "Xem thư mục nào đang chiếm nhiều chỗ nhất.", "See which folders take the most space."),
-            ),
-            (
-                Page::History,
-                tr(english, "Lịch sử dọn dẹp", "Cleanup history"),
-                tr(
-                    english,
-                    "Mọi thứ đã xóa hoặc chuyển vào Thùng rác, kèm dung lượng.",
-                    "Everything deleted or moved to the Trash, with sizes.",
-                ),
-            ),
-        ];
-        for pair in tools.chunks(2) {
-            ui.columns(2, |columns| {
-                for (column, (page, title, text)) in columns.iter_mut().zip(pair) {
-                    card(column, |ui| {
-                        ui.label(RichText::new(*title).strong().color(TEXT));
-                        ui.label(RichText::new(*text).small().color(MUTED));
-                        ui.horizontal(|ui| {
-                            if ui.add(secondary_button(tr(english, "Mở", "Open"))).clicked() {
-                                self.page = *page;
-                            }
-                        });
-                    });
-                }
-            });
-            ui.add_space(8.0);
+    pub(super) fn wizard_done(&mut self, outcome: Outcome) {
+        self.drives = platform::drives();
+        self.history_loaded = false;
+        let wizard = &mut self.wizard;
+        wizard.free_after = platform::free_space(&startup_disk());
+        // Drop what was deleted so a second run does not offer it again.
+        let deleted: HashSet<PathBuf> = outcome.temp.deleted.iter().chain(&outcome.dev.deleted).cloned().collect();
+        for group in wizard.temp_groups.iter_mut().chain(&mut wizard.dev_groups) {
+            group.items.retain(|item| !deleted.contains(&item.path));
         }
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(english, "Cài đặt Lưu trữ của macOS", "macOS Storage settings")).strong().color(TEXT));
-            ui.label(
-                RichText::new(tr(
-                    english,
-                    "Bật Tối ưu hóa dung lượng, lưu trong iCloud hoặc xem tệp đính kèm Mail, bản sao lưu iPhone và \"Dữ liệu hệ thống\".",
-                    "Turn on Optimize Storage, Store in iCloud, or review Mail attachments, iPhone backups and \"System Data\".",
-                ))
-                .small()
-                .color(MUTED),
-            );
-            if ui
-                .add_enabled(platform::CAN_REVEAL, secondary_button(tr(english, "Mở Cài đặt › Lưu trữ", "Open Settings › Storage")))
-                .clicked()
-            {
-                platform::open("x-apple.systempreferences:com.apple.settings.Storage");
-            }
-        });
+        wizard.outcome = Some(outcome);
+        wizard.step = Step::Report;
+        self.status = Status::Welcome;
     }
 }
 
@@ -1363,21 +1392,4 @@ fn mac_entries(results: &[TaskResult]) -> Vec<history::Entry> {
         .iter()
         .map(|r| history::Entry::now(history::Action::MacCleanup, r.freed, r.task.title(true), r.error.clone().unwrap_or_default()))
         .collect()
-}
-
-/// A small usage bar with the free space of a drive.
-fn drive_usage(ui: &mut egui::Ui, english: bool, drive: &DriveInfo) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let used = if drive.total > 0 { 1.0 - drive.free as f32 / drive.total as f32 } else { 0.0 };
-        ui.label(
-            RichText::new(if english {
-                format!("{} free", format_size(drive.free))
-            } else {
-                format!("trống {}", format_size(drive.free))
-            })
-            .small()
-            .color(MUTED),
-        );
-        space::usage_bar(ui, used, 120.0, space::fullness_color(used));
-    });
 }
